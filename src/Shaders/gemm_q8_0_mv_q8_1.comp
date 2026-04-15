@@ -1,0 +1,120 @@
+#version 450
+
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Q8_0 (split layout) × Q8_1 (quantized activation) Matrix-Vector Multiply
+// using hardware int8 dot product (dotPacked4x8EXT / DP4a)
+//
+// C[n] = sum_blk( w_scale[n,blk] * a_scale[blk] * dotProduct(w_qs[n,blk], a_qs[blk]) )
+//
+// Weight B: split Q8_0 layout
+//   [FP16 scales packed 2 per uint32, ceil(totalBlocks/2) uint32]
+//   [int8 quants packed 4 per uint32, totalElements/4 uint32]
+//
+// Activation A: Q8_1 format (from quantize_q8_1 shader)
+//   [int8 quants packed 4 per uint32, K/4 uint32]
+//   [float32 scales at actScaleOffset, K/32 uint32]
+//
+// Design: local_size = 32×4, 4 output rows per WG
+//   - Each warp of 32 threads processes one output row
+//   - K_PER_THREAD = 8 (two uint32 = 8 int8 per load, 2 dotPacked4x8EXT calls)
+//   - Iteration stride: 32 threads × 8 elements = 256 elements
+//   - 4× unrolled inner loop for ILP
+//   - subgroupAdd for warp reduction (no shared memory needed)
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { uint  A_data[]; };  // Q8_1 activation
+layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_data[]; };  // Q8_0 weight (split)
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };       // output
+
+layout(push_constant) uniform PushConstants {
+    uint M;               // must be 1
+    uint N;               // output rows
+    uint K;               // input cols (multiple of 32)
+    uint quantOffset;     // uint32 offset where quant section starts in B_data
+    uint actScaleOffset;  // uint32 offset where float32 scales start in A_data
+};
+
+void main() {
+    uint n = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+
+    float sum = 0.0;
+
+    if (n < N) {
+        uint blocks_per_row = K >> 5u;  // K / 32
+        uint K4 = K >> 2u;              // K / 4
+
+        // Weight layout pointers
+        uint w_scale_row_base = n * blocks_per_row;
+        uint w_quant_row_base = quantOffset + n * K4;
+
+        // 4× unrolled: 32 threads × 2 uint32 × 4 unroll = 1024 elements per unrolled block
+        uint iters4 = K4 >> 8u;  // full 4× unrolled groups
+
+        for (uint i4 = 0u; i4 < iters4; i4++) {
+            uint base_off = (i4 << 8u) + lane * 2u;
+
+            [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                uint off = base_off + u * 64u;
+
+                // Load weight quants (coalesced sequential reads)
+                uint w0 = B_data[w_quant_row_base + off];
+                uint w1 = B_data[w_quant_row_base + off + 1u];
+
+                // Load activation quants (L2-cached, tiny vector)
+                uint a0 = A_data[off];
+                uint a1 = A_data[off + 1u];
+
+                // DP4a signed int8 dot product
+                int32_t dot0 = dotPacked4x8EXT(int32_t(w0), int32_t(a0));
+                int32_t dot1 = dotPacked4x8EXT(int32_t(w1), int32_t(a1));
+                int dot_sum = int(dot0) + int(dot1);
+
+                // Scale lookup
+                uint blk = (off << 2u) >> 5u;
+
+                // Weight scale (FP16 from B_data scale section)
+                uint w_s_abs = w_scale_row_base + blk;
+                vec2 w_sp = unpackHalf2x16(B_data[w_s_abs >> 1u]);
+                float w_scale = ((w_s_abs & 1u) == 0u) ? w_sp.x : w_sp.y;
+
+                // Activation scale (float32 from A_data)
+                float a_scale = uintBitsToFloat(A_data[actScaleOffset + blk]);
+
+                sum += float(dot_sum) * w_scale * a_scale;
+            }
+        }
+
+        // Remainder: handle iterations that don't fill a full 4× unrolled block
+        uint rem_start = iters4 << 8u;
+        for (uint off = rem_start + lane * 2u; off < K4; off += 64u) {
+            uint w0 = B_data[w_quant_row_base + off];
+            uint w1 = B_data[w_quant_row_base + off + 1u];
+            uint a0 = A_data[off];
+            uint a1 = A_data[off + 1u];
+
+            int32_t dot0 = dotPacked4x8EXT(int32_t(w0), int32_t(a0));
+            int32_t dot1 = dotPacked4x8EXT(int32_t(w1), int32_t(a1));
+            int dot_sum = int(dot0) + int(dot1);
+
+            uint blk = (off << 2u) >> 5u;
+            uint w_s_abs = w_scale_row_base + blk;
+            vec2 w_sp = unpackHalf2x16(B_data[w_s_abs >> 1u]);
+            float w_scale = ((w_s_abs & 1u) == 0u) ? w_sp.x : w_sp.y;
+            float a_scale = uintBitsToFloat(A_data[actScaleOffset + blk]);
+
+            sum += float(dot_sum) * w_scale * a_scale;
+        }
+    }
+
+    sum = subgroupAdd(sum);
+
+    if (lane == 0u && n < N) {
+        C[n] = sum;
+    }
+}

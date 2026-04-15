@@ -1,0 +1,52 @@
+#version 450
+
+// RoPE with freq_factors (proportional RoPE for full attention layers)
+// Same as rope.comp but divides each pair's frequency by freq_factors[pair_idx]
+// Used for GGUF models that provide rope_freqs.weight
+// Input: Q or K vector [num_heads, seq_len, head_dim]
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer InputBuffer   { float input_data[];   };
+layout(set = 0, binding = 1) buffer OutputBuffer  { float output_data[];  };
+layout(set = 0, binding = 2) readonly buffer FreqFactors { float freq_factors[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_heads;
+    uint seq_len;
+    uint head_dim;
+    uint rope_dim;      // dimensions to apply RoPE
+    float theta;        // base frequency
+    uint pos_offset;    // position offset
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total_pairs = num_heads * seq_len * (rope_dim / 2);
+    if (idx >= total_pairs) return;
+
+    // idx -> (head, pos, pair_idx) decomposition
+    uint pair_idx = idx % (rope_dim / 2);
+    uint remainder = idx / (rope_dim / 2);
+    uint pos = remainder % seq_len;
+    uint head = remainder / seq_len;
+
+    // NeoX half-interleaved dimension layout: pair k rotates (src[k], src[k + ropeDim/2])
+    uint half_rope = rope_dim / 2;
+    uint base_offset = (head * seq_len + pos) * head_dim;
+    uint i0 = base_offset + pair_idx;
+    uint i1 = base_offset + pair_idx + half_rope;
+
+    // RoPE frequency with freq_factors (NeoX indexing)
+    float ff = freq_factors[pair_idx];
+    float freq = 1.0 / (pow(theta, float(pair_idx * 2) / float(rope_dim)) * ff);
+    float angle = float(pos + pos_offset) * freq;
+    float cos_val = cos(angle);
+    float sin_val = sin(angle);
+
+    // apply rotation
+    float x0 = input_data[i0];
+    float x1 = input_data[i1];
+    output_data[i0] = x0 * cos_val - x1 * sin_val;
+    output_data[i1] = x0 * sin_val + x1 * cos_val;
+}

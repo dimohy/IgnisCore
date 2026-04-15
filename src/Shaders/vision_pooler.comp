@@ -1,0 +1,59 @@
+#version 450
+
+// Vision Pooler: average-pool patches by position groups.
+// Groups patches into (pooling_kernel_size × pooling_kernel_size) blocks
+// and computes their mean hidden state.
+//
+// Input:  [num_patches, hidden_dim]
+// PosIds: [num_patches, 2] — (x, y) per patch
+// Output: [max_output_tokens, hidden_dim]
+// Counts: [max_output_tokens] — number of patches in each output group (for averaging)
+//
+// Each output token index = (px / kernel) * grid_width_pooled + (py / kernel)
+// where px, py are patch grid positions.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf  { float input_data[];  };
+layout(set = 0, binding = 1) readonly buffer PosBuf    { int pos_ids[];       };
+layout(set = 0, binding = 2) buffer OutputBuf          { float output_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_patches;
+    uint hidden_dim;
+    uint kernel_size;        // pooling_kernel_size (3)
+    uint max_output_tokens;  // max number of output soft tokens
+    uint grid_width_pooled;  // ceil(image_width_in_patches / kernel_size)
+};
+
+void main() {
+    // Each thread handles one (output_token, dim) pair
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= max_output_tokens * hidden_dim) return;
+
+    uint dim = idx % hidden_dim;
+    uint out_token = idx / hidden_dim;
+
+    // Scan all patches to find those belonging to this output group
+    float sum = 0.0;
+    uint count = 0;
+
+    for (uint p = 0; p < num_patches; p++) {
+        int px = pos_ids[p * 2];
+        int py = pos_ids[p * 2 + 1];
+
+        // Skip padding patches (indicated by -1, -1)
+        if (px < 0 || py < 0) continue;
+
+        uint group_x = uint(px) / kernel_size;
+        uint group_y = uint(py) / kernel_size;
+        uint group_idx = group_y * grid_width_pooled + group_x;
+
+        if (group_idx == out_token) {
+            sum += input_data[p * hidden_dim + dim];
+            count++;
+        }
+    }
+
+    output_data[out_token * hidden_dim + dim] = (count > 0) ? sum / float(count) : 0.0;
+}

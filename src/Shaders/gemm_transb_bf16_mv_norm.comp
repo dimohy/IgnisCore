@@ -1,0 +1,106 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused RmsNorm + BF16 Matrix-Vector Multiply (M=1 decode specialization)
+// C[n] = sum_k( rmsnorm(A, W_norm)[k] * bf16_to_fp32(B[n, k]) )
+//
+// Each workgroup independently normalizes the input vector in shared memory,
+// then performs the standard BF16 MV multiply. This eliminates a separate
+// RmsNorm dispatch + barrier between norm and projection.
+//
+// Optimizations:
+//   - subgroupAdd for both RMS reduction and MV dot-product reduction
+//   - uvec4 vectorized weight loads (8 BF16 values per load)
+//   - Requires K <= 4096 (hidden_size fits in shared memory)
+
+layout(local_size_x = 32, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA    { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufNorm { float norm_weight[]; };
+layout(set = 0, binding = 2) readonly  buffer BufB    { uint  B_packed[]; };
+layout(set = 0, binding = 3) writeonly buffer BufC    { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint N;      // out_features
+    uint K;      // in_features (hidden_size, must be <= 4096)
+    float eps;   // RmsNorm epsilon
+};
+
+const uint WG_N = 8;
+
+shared float s_a[4096];       // normalized A vector
+shared float s_rms_sg[8];     // per-subgroup partial sums for RMS reduction
+
+void main() {
+    uint n = gl_WorkGroupID.x * WG_N + gl_LocalInvocationID.y;
+    uint tid_k = gl_LocalInvocationID.x;
+    uint tid = gl_LocalInvocationID.y * 32 + gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;  // subgroup index (0..7)
+    uint k_half = K >> 1;
+
+    // ─── Step 1: Load A into shared memory + compute sum(x²) ───
+    float local_sq = 0.0;
+    for (uint i = tid; i < K; i += 256) {
+        float val = A[i];
+        s_a[i] = val;
+        local_sq += val * val;
+    }
+
+    // Reduce sum of squares: subgroupAdd within each warp, then cross-warp via shared
+    local_sq = subgroupAdd(local_sq);
+    if (tid_k == 0) {
+        s_rms_sg[sg_id] = local_sq;
+    }
+    barrier();
+
+    // Sum 8 partial sums (all threads read, single-threaded sum is fast for 8 values)
+    float total_sq = s_rms_sg[0] + s_rms_sg[1] + s_rms_sg[2] + s_rms_sg[3]
+                   + s_rms_sg[4] + s_rms_sg[5] + s_rms_sg[6] + s_rms_sg[7];
+
+    // ─── Step 2: Normalize in-place ───
+    float inv_rms = 1.0 / sqrt(total_sq / float(K) + eps);
+    for (uint i = tid; i < K; i += 256) {
+        s_a[i] = s_a[i] * inv_rms * norm_weight[i];
+    }
+    barrier();
+
+    // ─── Step 3: BF16 MV multiply using normalized shared memory ───
+    float sum = 0.0;
+
+    if (n < N) {
+        uint base = n * k_half;
+
+        // vec4 strided loop: 4 packed uint = 8 BF16 values per iteration
+        uint w = tid_k * 4;
+        for (; w + 3 < k_half; w += 128) {
+            uint p0 = B_packed[base + w];
+            uint p1 = B_packed[base + w + 1];
+            uint p2 = B_packed[base + w + 2];
+            uint p3 = B_packed[base + w + 3];
+            uint lk = w * 2;
+            sum += s_a[lk]     * uintBitsToFloat((p0 & 0xFFFFu) << 16u)
+                 + s_a[lk + 1] * uintBitsToFloat(p0 & 0xFFFF0000u)
+                 + s_a[lk + 2] * uintBitsToFloat((p1 & 0xFFFFu) << 16u)
+                 + s_a[lk + 3] * uintBitsToFloat(p1 & 0xFFFF0000u)
+                 + s_a[lk + 4] * uintBitsToFloat((p2 & 0xFFFFu) << 16u)
+                 + s_a[lk + 5] * uintBitsToFloat(p2 & 0xFFFF0000u)
+                 + s_a[lk + 6] * uintBitsToFloat((p3 & 0xFFFFu) << 16u)
+                 + s_a[lk + 7] * uintBitsToFloat(p3 & 0xFFFF0000u);
+        }
+        // Remainder
+        for (; w < k_half; w += 32) {
+            uint packed = B_packed[base + w];
+            uint lk = w * 2;
+            sum += s_a[lk]     * uintBitsToFloat((packed & 0xFFFFu) << 16u)
+                 + s_a[lk + 1] * uintBitsToFloat(packed & 0xFFFF0000u);
+        }
+    }
+
+    // Warp-level reduction via subgroupAdd
+    sum = subgroupAdd(sum);
+
+    if (tid_k == 0 && n < N) {
+        C[n] = sum;
+    }
+}

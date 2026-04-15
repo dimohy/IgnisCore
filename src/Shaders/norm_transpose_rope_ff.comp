@@ -1,0 +1,85 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused RmsNorm + Transpose [S*H, D] → [H, S, D] + RoPE with freq_factors
+// Same as norm_transpose_rope.comp but divides frequency by freq_factors[pair_idx]
+// Used for full attention layers with proportional RoPE (GGUF rope_freqs.weight)
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn   { float in_data[];      };
+layout(set = 0, binding = 1) readonly  buffer BufNorm { float norm_weight[];   };
+layout(set = 0, binding = 2) writeonly buffer BufOut  { float out_data[];     };
+layout(set = 0, binding = 3) readonly  buffer BufFF   { float freq_factors[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numHeads;
+    uint seqLen;
+    uint headDim;
+    float eps;
+    uint ropeDim;
+    float ropeTheta;
+    uint posOffset;
+};
+
+shared float s_sg_sums[8];
+shared float s_vals[512];
+
+void main() {
+    uint wg_id = gl_WorkGroupID.x;
+    uint head = wg_id / seqLen;
+    uint seq = wg_id % seqLen;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint src_base = (seq * numHeads + head) * headDim;
+    uint dst_base = (head * seqLen + seq) * headDim;
+
+    // ─── Step 1: Load + sum of squares ───
+    float local_sq = 0.0;
+    for (uint d = tid; d < headDim; d += 256) {
+        float v = in_data[src_base + d];
+        s_vals[d] = v;
+        local_sq += v * v;
+    }
+
+    local_sq = subgroupAdd(local_sq);
+    if (gl_SubgroupInvocationID == 0)
+        s_sg_sums[gl_SubgroupID] = local_sq;
+    barrier();
+
+    float total_sq = s_sg_sums[0] + s_sg_sums[1] + s_sg_sums[2] + s_sg_sums[3]
+                   + s_sg_sums[4] + s_sg_sums[5] + s_sg_sums[6] + s_sg_sums[7];
+    float inv_rms = 1.0 / sqrt(total_sq / float(headDim) + eps);
+
+    // ─── Step 2: Normalize ───
+    for (uint d = tid; d < headDim; d += 256) {
+        s_vals[d] = s_vals[d] * inv_rms * norm_weight[d];
+    }
+    barrier();
+
+    // ─── Step 3: RoPE with freq_factors + write transposed output ───
+    uint half_rope = ropeDim / 2;
+    uint pos = posOffset + seq;
+
+    for (uint d = tid; d < headDim; d += 256) {
+        if (d < half_rope) {
+            float x0 = s_vals[d];
+            float x1 = s_vals[d + half_rope];
+            float ff = freq_factors[d];
+            float freq = 1.0 / (pow(ropeTheta, float(d * 2) / float(ropeDim)) * ff);
+            float angle = float(pos) * freq;
+            out_data[dst_base + d] = x0 * cos(angle) - x1 * sin(angle);
+        } else if (d < ropeDim) {
+            uint pair_d = d - half_rope;
+            float x0 = s_vals[pair_d];
+            float x1 = s_vals[d];
+            float ff = freq_factors[pair_d];
+            float freq = 1.0 / (pow(ropeTheta, float(pair_d * 2) / float(ropeDim)) * ff);
+            float angle = float(pos) * freq;
+            out_data[dst_base + d] = x0 * sin(angle) + x1 * cos(angle);
+        } else {
+            out_data[dst_base + d] = s_vals[d];
+        }
+    }
+}

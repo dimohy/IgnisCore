@@ -1,0 +1,1670 @@
+using IgnisCore.Gpu;
+using IgnisCore.Model;
+using IgnisCore.TurboQuant;
+using Silk.NET.Vulkan;
+using Buffer = Silk.NET.Vulkan.Buffer;
+
+namespace IgnisCore.Engine;
+
+/// <summary>
+/// Gemma 4 Transformer inference engine.
+/// Handles both prefill (full prompt processing) and decode (single token generation).
+///
+/// Gemma 4 specific features:
+/// - Per-layer input mechanism (embed_tokens_per_layer + per_layer_model_projection)
+/// - Q/K per-head RMSNorm
+/// - Pre/Post feedforward RMSNorm
+/// - Layer scalar
+/// - KV sharing (last N layers reuse earlier layers' KV cache)
+/// - Final logit softcapping (tanh)
+/// </summary>
+public sealed unsafe class TransformerEngine : IDisposable
+{
+    private readonly TensorOps _ops;
+    private readonly BufferManager _buf;
+    private readonly ModelConfig _config;
+    private readonly ModelWeights _weights;
+    private readonly KvCache _kvCache;
+    private readonly bool _isGptq;
+    private readonly string _tensorPrefix;
+    private readonly bool _hasPerLayerInput;
+    private readonly float _perLayerInputScale;
+    private readonly float _perLayerModelProjectionScale;
+    private readonly int _perLayerDim;  // hidden_size_per_layer_input (256)
+    private readonly bool _cpuEmbedding; // true if embed_tokens is on CPU (too large for VRAM)
+    private readonly bool _fp16Embedding; // true if embed_tokens is FP16 on GPU
+    private readonly bool _bf16Embedding; // true if embed_tokens is BF16 on GPU
+    private readonly bool _q8_0Embedding; // true if embed_tokens is Q8_0 on GPU
+    private readonly float[] _layerScalars; // cached per-layer scalar values
+    private readonly bool _hasFreqFactors; // true if rope_freqs.weight exists (GGUF proportional RoPE)
+    private bool _disposed;
+
+    // Reusable scratch GPU buffers (allocated for max sequence length)
+    private ScratchBuffers _scratch;
+
+    // All-ones buffer for V norm (emulates with_scale=False)
+    private Buffer _onesBuffer;
+    private DeviceMemory _onesMem;
+
+    public ModelConfig Config => _config;
+    public KvCache KvCache => _kvCache;
+    public TurboQuantKvCache? TqKvCache { get; set; }
+    public int MaxLayersDebug { get; set; } = -1; // -1 = all layers
+    public bool DebugDisableMLP { get; set; }
+    public bool DebugDisablePerLayerInput { get; set; }
+    public bool DebugDisablePerLayerInputDecode { get; set; } = false; // disable per-layer input for decode only
+    public bool DebugDisableAttention { get; set; }
+    public bool DebugForceSlowDecode { get; set; } = false; // force prefill path for decode
+    public int DebugReadbackLayer { get; set; } = -1; // -1 = disabled
+    public bool DebugDumpNorms { get; set; } = false; // dump hidden state norms per layer
+    public TensorOps Ops => _ops;
+    public double LastPerLayerCpuMs { get; private set; }
+    public double LastDownloadMs { get; private set; }
+
+    public TransformerEngine(TensorOps ops, ModelConfig config, ModelWeights weights, int maxSeqLen = 2048)
+    {
+        _ops = ops;
+        _buf = ops.BufferManager;
+        _config = config;
+        _weights = weights;
+        _isGptq = config.IsGptq;
+
+        // Determine tensor name prefix
+        _tensorPrefix = weights.HasTensor("model.language_model.embed_tokens.weight")
+                        || weights.HasCpuTensor("model.language_model.embed_tokens.weight")
+            ? "model.language_model."
+            : weights.HasTensor("model.embed_tokens.weight")
+                        || weights.HasCpuTensor("model.embed_tokens.weight")
+                ? "model."
+                : "";
+
+        // Check if embed_tokens is on CPU (too large for VRAM)
+        string embedName = _tensorPrefix + "embed_tokens.weight";
+        _cpuEmbedding = weights.HasCpuTensor(embedName) && !weights.HasTensor(embedName);
+
+        // Detect FP16/BF16/Q8_0 embedding on GPU
+        _fp16Embedding = weights.HasTensor(embedName) && weights.GetTensor(embedName).IsFP16;
+        _bf16Embedding = weights.HasTensor(embedName) && weights.GetTensor(embedName).IsBF16;
+        _q8_0Embedding = weights.HasTensor(embedName) && weights.GetTensor(embedName).IsQ8_0;
+
+        // Per-layer input configuration
+        _perLayerDim = config.HiddenSizePerLayerInput;
+        _hasPerLayerInput = _perLayerDim > 0;
+        _perLayerInputScale = MathF.Pow(2.0f, -0.5f); // 2^(-0.5) = 0.7071
+        _perLayerModelProjectionScale = MathF.Pow(config.HiddenSize, -0.5f); // 1/sqrt(hidden_size)
+
+        // Determine per-layer head_dim (sliding -> head_dim, full -> global_head_dim)
+        int[] headDimPerLayer = new int[config.NumHiddenLayers];
+        int globalHd = config.GlobalHeadDim ?? config.HeadDim * 2;
+        for (int i = 0; i < config.NumHiddenLayers; i++)
+        {
+            bool isFull = config.LayerTypes is not null &&
+                          i < config.LayerTypes.Length &&
+                          config.LayerTypes[i] == "full_attention";
+            headDimPerLayer[i] = isFull ? globalHd : config.HeadDim;
+        }
+
+        _kvCache = new KvCache(_buf, config.NumHiddenLayers, config.NumKvSharedLayers,
+            config.NumKeyValueHeads, config.HeadDim, maxSeqLen,
+            headDimPerLayer, config.LayerTypes);
+        _scratch = AllocateScratchBuffers(config, maxSeqLen, globalHd);
+
+        // Create all-ones buffer for V norm (max head_dim size)
+        int maxHd = Math.Max(config.HeadDim, globalHd);
+        CreateOnesBuffer(maxHd);
+
+        // Check for proportional RoPE freq_factors (GGUF rope_freqs.weight)
+        string ropeFreqsName = _tensorPrefix + "rope_freqs.weight";
+        _hasFreqFactors = weights.HasTensor(ropeFreqsName);
+        if (_hasFreqFactors)
+            Console.Error.WriteLine($"[INFO] Proportional RoPE enabled (rope_freqs.weight loaded)");
+
+        // Pre-cache layer_scalar values from GPU to CPU
+        _layerScalars = new float[config.NumHiddenLayers];
+        for (int i = 0; i < config.NumHiddenLayers; i++)
+        {
+            string scalarName = $"{_tensorPrefix}layers.{i}.layer_scalar";
+            if (weights.HasTensor(scalarName))
+            {
+                var st = weights.GetTensor(scalarName);
+                var data = _buf.DebugReadDeviceBuffer(st.Buffer, 1);
+                _layerScalars[i] = data[0];
+            }
+            else
+            {
+                _layerScalars[i] = 1.0f;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Forward pass: input token IDs -> final logits [vocabSize].
+    /// seqLen > 1 = prefill, seqLen == 1 = decode.
+    /// </summary>
+    public void Forward(ReadOnlySpan<int> tokenIds, Span<float> outLogits)
+        => Forward(tokenIds, outLogits, null);
+
+    /// <summary>
+    /// Greedy forward pass: returns argmax token ID directly via GPU-side reduction.
+    /// Skips 1MB logits download + CPU argmax. Softcapping is monotonic and doesn't affect argmax.
+    /// Only valid for decode (seqLen=1) with GPU embedding path.
+    /// </summary>
+    public int ForwardGreedy(ReadOnlySpan<int> tokenIds)
+    {
+        // Run full forward pass but skip logits download
+        Span<float> dummyLogits = stackalloc float[0];
+        ForwardCore(tokenIds, dummyLogits, null, greedy: true);
+
+        // Read argmax result (single uint) from ArgMaxScratchBuf[0]
+        Span<uint> result = stackalloc uint[1];
+        _buf.DownloadFromBuffer(_scratch.ArgMaxScratchMem, result);
+        return (int)result[0];
+    }
+
+    /// <summary>
+    /// Forward pass with optional vision embedding injection.
+    /// Vision embeddings replace image_token positions after text embedding.
+    /// </summary>
+    public void Forward(ReadOnlySpan<int> tokenIds, Span<float> outLogits, VisionInject? vision)
+        => ForwardCore(tokenIds, outLogits, vision, greedy: false);
+
+    private void ForwardCore(ReadOnlySpan<int> tokenIds, Span<float> outLogits, VisionInject? vision, bool greedy)
+    {
+        uint seqLen = (uint)tokenIds.Length;
+        uint hiddenSize = (uint)_config.HiddenSize;
+        uint posOffset = _kvCache.KvLength;
+        ulong hiddenBytes = (ulong)(seqLen * hiddenSize * sizeof(float));
+
+        // 1. Upload token IDs to GPU
+        UploadTokenIds(tokenIds);
+
+        // 2. Embedding lookup + scale
+        float embedScale = MathF.Sqrt(_config.HiddenSize);
+        string embedName = _tensorPrefix + "embed_tokens.weight";
+
+        if (_cpuEmbedding)
+        {
+            // CPU-side: lookup rows from mmap, scale, upload to GPU
+            float[] embedData = new float[tokenIds.Length * _config.HiddenSize];
+            _weights.LookupCpuEmbeddingRows(embedName, tokenIds, embedData.AsSpan());
+
+            for (int i = 0; i < embedData.Length; i++)
+                embedData[i] *= embedScale;
+
+            _buf.UploadToDeviceBufferChunked(_scratch.HiddenA, embedData.AsSpan());
+
+
+        }
+
+        // Per-layer input: embed_tokens_per_layer may be on CPU even when embed_tokens is on GPU
+        if (_hasPerLayerInput && !_weights.HasTensor(_tensorPrefix + "embed_tokens_per_layer.weight"))
+        {
+            var plSw = System.Diagnostics.Stopwatch.StartNew();
+            PreparePerLayerInputsCpu(tokenIds);
+            plSw.Stop();
+            LastPerLayerCpuMs = plSw.Elapsed.TotalMilliseconds;
+        }
+        else
+        {
+            LastPerLayerCpuMs = 0;
+        }
+
+        // Begin batched GPU command recording
+        _ops.BeginBatch();
+
+        if (_q8_0Embedding)
+        {
+            // Q8_0 split layout GPU-side: embedding_q8_0 shader
+            var embedTable = _weights.GetTensor(embedName);
+            _ops.EmbeddingQ8_0(embedTable.Buffer, _scratch.TokenIdBuf, _scratch.HiddenA,
+                seqLen, hiddenSize, embedTable.ByteSize, hiddenBytes,
+                embedTable.Q8_0QuantWordOffset, (uint)_config.VocabSize);
+            _ops.InsertBarrier();
+            _ops.Scale(_scratch.HiddenA, _scratch.HiddenB, seqLen * hiddenSize, embedScale, hiddenBytes);
+            SwapHidden();
+        }
+        else if (_bf16Embedding)
+        {
+            // BF16 GPU-side: embedding_bf16 shader (dequant via u<<16)
+            var embedTable = _weights.GetTensor(embedName);
+            _ops.EmbeddingBF16(embedTable.Buffer, _scratch.TokenIdBuf, _scratch.HiddenA,
+                seqLen, hiddenSize, embedTable.ByteSize, hiddenBytes);
+            _ops.InsertBarrier();
+            _ops.Scale(_scratch.HiddenA, _scratch.HiddenB, seqLen * hiddenSize, embedScale, hiddenBytes);
+            SwapHidden();
+        }
+        else if (_fp16Embedding)
+        {
+            // FP16 GPU-side: embedding_fp16 shader
+            var embedTable = _weights.GetTensor(embedName);
+            _ops.EmbeddingFP16(embedTable.Buffer, _scratch.TokenIdBuf, _scratch.HiddenA,
+                seqLen, hiddenSize, embedTable.ByteSize, hiddenBytes);
+            _ops.InsertBarrier();
+            _ops.Scale(_scratch.HiddenA, _scratch.HiddenB, seqLen * hiddenSize, embedScale, hiddenBytes);
+            SwapHidden();
+        }
+        else if (!_cpuEmbedding)
+        {
+            // FP32 GPU-side: embedding shader
+            var embedTable = _weights.GetTensor(embedName);
+            _ops.Embedding(embedTable.Buffer, _scratch.TokenIdBuf, _scratch.HiddenA,
+                seqLen, hiddenSize, embedTable.ByteSize, hiddenBytes);
+            _ops.InsertBarrier();
+            _ops.Scale(_scratch.HiddenA, _scratch.HiddenB, seqLen * hiddenSize, embedScale, hiddenBytes);
+            SwapHidden();
+        }
+
+        // 2b. Vision embedding injection: replace image_token hidden states
+        if (vision is { } v)
+        {
+            ulong dstOffset = (ulong)(v.StartPos * (int)hiddenSize * sizeof(float));
+            ulong copySize = (ulong)(v.Count * (int)hiddenSize * sizeof(float));
+            _ops.CopyBufferRegionInBatch(v.Buffer, 0, _scratch.HiddenA, dstOffset, copySize);
+        }
+
+        // 3. Per-layer input preparation
+        if (_hasPerLayerInput)
+        {
+            string plEmbedName = _tensorPrefix + "embed_tokens_per_layer.weight";
+            bool plOnGpu = _weights.HasTensor(plEmbedName);
+            if (plOnGpu && _weights.GetTensor(plEmbedName).IsQ8_0)
+                PreparePerLayerEmbedQ8_0(seqLen);
+            else if (plOnGpu && _weights.GetTensor(plEmbedName).IsBF16)
+                PreparePerLayerEmbedBF16(seqLen);
+            else if (plOnGpu && _weights.GetTensor(plEmbedName).IsFP16)
+                PreparePerLayerEmbedFP16(seqLen);
+            else if (!plOnGpu)
+            {
+                // CPU path: already handled in PreparePerLayerInputsCpu before BeginBatch
+            }
+            PreparePerLayerInputsGpu(seqLen, hiddenBytes);
+        }
+
+        // 4. Run transformer layers
+        int maxLayersToRun = MaxLayersDebug >= 0 ? Math.Min(MaxLayersDebug, _config.NumHiddenLayers) : _config.NumHiddenLayers;
+        // Pipeline splits: submit CBs early so GPU can start while CPU records remaining layers
+        int splitInterval = Math.Max(1, maxLayersToRun / 14);
+        for (int layer = 0; layer < maxLayersToRun; layer++)
+        {
+            // CPU/GPU pipelining: submit chunks so GPU starts executing
+            if (layer > 0 && layer % splitInterval == 0 && seqLen == 1 && !DebugForceSlowDecode)
+                _ops.SubmitAndContinueBatch();
+            // In MinimalBarriers mode, only force barrier at layer boundaries
+            if (_ops.MinimalBarriers)
+                _ops.ForceBarrier();
+            RunTransformerLayer(layer, seqLen, posOffset, hiddenBytes);
+
+            // Dump hidden state norm after each layer
+            if (DebugDumpNorms)
+            {
+                _ops.EndBatch();
+                var h = _buf.DebugReadDeviceBuffer(_scratch.HiddenA, (int)(seqLen * hiddenSize));
+                // Compute norm of last token's hidden state
+                int start = (int)((seqLen - 1) * hiddenSize);
+                float sumSq = 0;
+                float maxAbs = 0;
+                for (int j = start; j < start + (int)hiddenSize; j++)
+                {
+                    sumSq += h[j] * h[j];
+                    float a = MathF.Abs(h[j]);
+                    if (a > maxAbs) maxAbs = a;
+                }
+                float rms = MathF.Sqrt(sumSq / hiddenSize);
+                string lType = _config.LayerTypes is not null && layer < _config.LayerTypes.Length
+                    ? (_config.LayerTypes[layer] == "full_attention" ? "F" : "S") : "?";
+                bool isShared = _kvCache.IsSharedLayer(layer);
+                Console.Error.WriteLine($"  L{layer,2}({lType}{(isShared ? "s" : " ")}) rms={rms:G6} max={maxAbs:G6} h[0..3]=[{h[start]:G5},{h[start + 1]:G5},{h[start + 2]:G5},{h[start + 3]:G5}]");
+
+                // Detailed dump matching llama.cpp l_out format (all tokens, sum + first/last 3 values)
+                if (Environment.GetEnvironmentVariable("IGNIS_DUMP_DETAIL") is "1")
+                {
+                    float totalSum = 0;
+                    for (int t = 0; t < (int)seqLen; t++)
+                    {
+                        int tOff = t * (int)hiddenSize;
+                        float tokenSum = 0;
+                        for (int d = 0; d < (int)hiddenSize; d++)
+                            tokenSum += h[tOff + d];
+                        totalSum += tokenSum;
+                        Console.Error.Write($"    tok{t}: [{h[tOff]:F4}, {h[tOff + 1]:F4}, {h[tOff + 2]:F4}, ..., ");
+                        Console.Error.WriteLine($"{h[tOff + (int)hiddenSize - 3]:F4}, {h[tOff + (int)hiddenSize - 2]:F4}, {h[tOff + (int)hiddenSize - 1]:F4}]");
+                    }
+                    Console.Error.WriteLine($"    sum = {totalSum:F6}");
+                }
+
+                _ops.BeginBatch();
+            }
+        }
+
+        // 4b. Deferred quantization: bulk-encode FP32 KV cache after prefill
+        if (seqLen > 1 && TqKvCache is not null)
+        {
+            TqKvCache.BulkEncodeFromCache(_kvCache, seqLen, posOffset);
+        }
+
+        // 4c. Debug: dump pre-final-norm hidden state RMS per decode step
+        if (Environment.GetEnvironmentVariable("IGNIS_DUMP_HIDDEN") is "1")
+        {
+            _ops.EndBatch();
+            var h = _buf.DebugReadDeviceBuffer(_scratch.HiddenA, (int)(seqLen * hiddenSize));
+            // For prefill, dump last token. For decode, dump the only token.
+            int start = (int)((seqLen - 1) * hiddenSize);
+            float sumSq = 0;
+            float sumAbs = 0;
+            for (int j = start; j < start + (int)hiddenSize; j++)
+            {
+                sumSq += h[j] * h[j];
+                sumAbs += MathF.Abs(h[j]);
+            }
+            float rms = MathF.Sqrt(sumSq / hiddenSize);
+            float meanAbs = sumAbs / hiddenSize;
+            Console.Error.WriteLine($"  [HIDDEN] pos={posOffset} seqLen={seqLen} rms={rms:G6} meanAbs={meanAbs:G6} h[0..4]=[{h[start]:G5},{h[start + 1]:G5},{h[start + 2]:G5},{h[start + 3]:G5},{h[start + 4]:G5}]");
+            _ops.BeginBatch();
+        }
+
+        // 5. Final RMSNorm
+        var finalNorm = _weights.GetTensor(_tensorPrefix + "norm.weight");
+        _ops.ForceBarrier(); // HiddenA from last layer (always needed)
+        _ops.RmsNorm(_scratch.HiddenA, finalNorm.Buffer, _scratch.HiddenB,
+            seqLen, hiddenSize, _config.RmsNormEps,
+            hiddenBytes, finalNorm.ByteSize, hiddenBytes);
+
+
+        // 6. LM Head - compute logits from last token's hidden state (inside batch)
+        ulong lastHiddenBytes = (ulong)(hiddenSize * sizeof(float));
+        ulong logitsBytes = (ulong)((long)_config.VocabSize * sizeof(float));
+
+        if (!_cpuEmbedding)
+        {
+            // Copy last token's hidden state inside batch
+            ulong srcOffset = seqLen > 1
+                ? (ulong)((seqLen - 1) * hiddenSize * sizeof(float))
+                : 0;
+            _ops.CopyBufferRegionInBatch(_scratch.HiddenB, srcOffset,
+                _scratch.LastHidden, 0, lastHiddenBytes);
+
+            // Logits GEMM inside batch
+            var embedTableLogits = _weights.GetTensor(embedName);
+            if (_q8_0Embedding)
+            {
+                // Quantize last hidden state for dotPacked4x8EXT LM head
+                QuantizeActivation(_scratch.LastHidden, hiddenSize, lastHiddenBytes);
+                _ops.InsertBarrier();
+                _ops.GemmQ8_0Q8_1(_scratch.ActQ8_1, embedTableLogits.Buffer, _scratch.LogitsBuf,
+                    (uint)_config.VocabSize, hiddenSize,
+                    _scratch.ActQ8_1Size, embedTableLogits.ByteSize, logitsBytes,
+                    embedTableLogits.Q8_0QuantWordOffset);
+            }
+            else if (_bf16Embedding)
+            {
+                _ops.GemmTransBBF16(_scratch.LastHidden, embedTableLogits.Buffer, _scratch.LogitsBuf,
+                    1, (uint)_config.VocabSize, hiddenSize,
+                    lastHiddenBytes, embedTableLogits.ByteSize, logitsBytes);
+            }
+            else if (_fp16Embedding)
+            {
+                _ops.GemmTransBFP16(_scratch.LastHidden, embedTableLogits.Buffer, _scratch.LogitsBuf,
+                    1, (uint)_config.VocabSize, hiddenSize,
+                    lastHiddenBytes, embedTableLogits.ByteSize, logitsBytes);
+            }
+            else
+            {
+                _ops.GemmTransB(_scratch.LastHidden, embedTableLogits.Buffer, _scratch.LogitsBuf,
+                    1, (uint)_config.VocabSize, hiddenSize,
+                    lastHiddenBytes, embedTableLogits.ByteSize, logitsBytes);
+            }
+
+            if (greedy)
+            {
+                // GPU-side argmax: skip 1MB logits download, just find max index
+                _ops.InsertBarrier(); // LogitsBuf from GEMV
+                _ops.ArgMax(_scratch.LogitsBuf, _scratch.ArgMaxScratchBuf,
+                    (uint)_config.VocabSize, logitsBytes, _scratch.ArgMaxScratchSize);
+                // ArgMax result written to ArgMaxScratchBuf[0] — download after EndBatch
+            }
+            else
+            {
+                // Copy logits from device-local to staging buffer (inside batch, DMA)
+                _ops.CopyBufferInBatch(_scratch.LogitsBuf, _scratch.LogitsStagingBuf, logitsBytes);
+            }
+        }
+
+        // End batched GPU command recording (submit + wait)
+        _ops.EndBatch();
+
+        var dlSw = System.Diagnostics.Stopwatch.StartNew();
+        if (greedy)
+        {
+            // Greedy: argmax result already computed on GPU.
+            // ArgMaxScratchBuf[0] = argmax index. Downloaded by caller via ForwardGreedy().
+            // Softcapping is monotonic (tanh) — doesn't change argmax. Skip download+softcap.
+        }
+        else if (_cpuEmbedding)
+        {
+            // CPU path: copy + logits must happen after EndBatch
+            if (seqLen > 1)
+            {
+                ulong srcOffset = (ulong)((seqLen - 1) * hiddenSize * sizeof(float));
+                _buf.CopyBufferRegion(_scratch.HiddenB, srcOffset,
+                    _scratch.LastHidden, 0, lastHiddenBytes);
+            }
+            else
+            {
+                _buf.CopyBufferRegion(_scratch.HiddenB, 0,
+                    _scratch.LastHidden, 0, lastHiddenBytes);
+            }
+            float[] lastHidden = new float[_config.HiddenSize];
+            _buf.DownloadFromBuffer(_scratch.LastHiddenMem, lastHidden.AsSpan());
+
+            float[] logitsBuf = new float[_config.VocabSize];
+            ComputeLogitsCpu(lastHidden, logitsBuf);
+
+            logitsBuf.AsSpan().CopyTo(outLogits);
+        }
+        else
+        {
+            // Invalidate CPU cache for non-coherent staging buffer, then direct memcpy
+            _buf.InvalidateMemory(_scratch.LogitsStagingMem);
+            ulong logitsSize = (ulong)(_config.VocabSize * sizeof(float));
+            fixed (float* pDest = outLogits)
+            {
+                System.Buffer.MemoryCopy(_scratch.LogitsStagingMapped, pDest,
+                    (long)logitsSize, (long)logitsSize);
+            }
+        }
+
+        // 7. Final logit softcapping (CPU-side) — skip in greedy mode (tanh is monotonic)
+        if (!greedy && _config.FinalLogitSoftcapping is float cap && cap > 0)
+        {
+            // Debug: dump raw logits before softcapping
+            if (Environment.GetEnvironmentVariable("IGNIS_DUMP_RAW_LOGITS") == "1")
+            {
+                // Find top-5 raw logits
+                int vocabSize = _config.VocabSize;
+                int[] topIdx = [0, 1, 2, 3, 4];
+                float[] topVal = [outLogits[0], outLogits[1], outLogits[2], outLogits[3], outLogits[4]];
+                for (int i = 5; i < vocabSize; i++)
+                {
+                    int minPos = 0;
+                    for (int j = 1; j < 5; j++) { if (topVal[j] < topVal[minPos]) minPos = j; }
+                    if (outLogits[i] > topVal[minPos]) { topVal[minPos] = outLogits[i]; topIdx[minPos] = i; }
+                }
+                // Sort by value descending
+                for (int i = 0; i < 4; i++)
+                    for (int j = i + 1; j < 5; j++)
+                        if (topVal[j] > topVal[i]) { (topVal[i], topVal[j]) = (topVal[j], topVal[i]); (topIdx[i], topIdx[j]) = (topIdx[j], topIdx[i]); }
+                float rawMean = 0;
+                for (int i = 0; i < vocabSize; i++) rawMean += outLogits[i];
+                rawMean /= vocabSize;
+                Console.Error.WriteLine($"  [RAW_LOGIT] top5=[{topIdx[0]}:{topVal[0]:G6} {topIdx[1]}:{topVal[1]:G6} {topIdx[2]}:{topVal[2]:G6} {topIdx[3]}:{topVal[3]:G6} {topIdx[4]}:{topVal[4]:G6}] mean={rawMean:G6}");
+            }
+            for (int i = 0; i < _config.VocabSize; i++)
+            {
+                outLogits[i] = cap * MathF.Tanh(outLogits[i] / cap);
+            }
+        }
+
+        // Advance KV cache position
+        dlSw.Stop();
+        LastDownloadMs = dlSw.Elapsed.TotalMilliseconds;
+        _kvCache.Advance(tokenIds.Length);
+        TqKvCache?.Advance(tokenIds.Length);
+    }
+
+    public void Reset()
+    {
+        _kvCache.Reset();
+        TqKvCache?.Reset();
+    }
+
+    // ─── Internal Implementation ───
+
+    /// <summary>
+    /// CPU-side logits computation: hidden[1, H] @ embed_tokens[V, H]^T = logits[1, V]
+    /// Used when embed_tokens is too large for VRAM.
+    /// </summary>
+    private void ComputeLogitsCpu(ReadOnlySpan<float> hidden, Span<float> logits)
+    {
+        string embedName = _tensorPrefix + "embed_tokens.weight";
+        int vocabSize = _config.VocabSize;
+        int hiddenSize = _config.HiddenSize;
+
+        // Read embed_tokens rows in batches for memory efficiency
+        const int batchSize = 1024;
+        int[] batchIds = new int[batchSize];
+        float[] batchRows = new float[batchSize * hiddenSize];
+
+        for (int vStart = 0; vStart < vocabSize; vStart += batchSize)
+        {
+            int count = Math.Min(batchSize, vocabSize - vStart);
+            for (int i = 0; i < count; i++)
+                batchIds[i] = vStart + i;
+
+            _weights.LookupCpuEmbeddingRows(embedName, batchIds.AsSpan(0, count),
+                batchRows.AsSpan(0, count * hiddenSize));
+
+            for (int i = 0; i < count; i++)
+            {
+                float dot = 0;
+                var row = batchRows.AsSpan(i * hiddenSize, hiddenSize);
+                for (int k = 0; k < hiddenSize; k++)
+                    dot += hidden[k] * row[k];
+                logits[vStart + i] = dot;
+            }
+        }
+    }
+
+    /// <summary>
+    /// CPU part of per-layer input preparation:
+    /// embed_tokens_per_layer lookup, scale, and upload to host-visible GPU buffer.
+    /// Must be called BEFORE BeginBatch.
+    /// </summary>
+    private void PreparePerLayerInputsCpu(ReadOnlySpan<int> tokenIds)
+    {
+        int nLayers = _config.NumHiddenLayers;
+        int totalPerLayerDim = nLayers * _perLayerDim;
+        uint totalElements = (uint)tokenIds.Length * (uint)totalPerLayerDim;
+
+        string cpuEmbedName = _tensorPrefix + "embed_tokens_per_layer.weight";
+
+        float[] embedData = new float[totalElements];
+        _weights.LookupCpuEmbeddingRows(cpuEmbedName, tokenIds, embedData.AsSpan());
+
+        float perLayerEmbedScale = MathF.Sqrt(_perLayerDim);
+        for (int i = 0; i < embedData.Length; i++)
+            embedData[i] *= perLayerEmbedScale;
+
+        _buf.UploadToBuffer(_scratch.PerLayerEmbedMem, embedData.AsSpan());
+    }
+
+    /// <summary>
+    /// GPU FP16 per-layer embedding lookup: reads embed_tokens_per_layer (FP16) directly on GPU.
+    /// Replaces PreparePerLayerInputsCpu when embeddings are FP16 on GPU.
+    /// Must be called inside BeginBatch.
+    /// </summary>
+    private void PreparePerLayerEmbedFP16(uint seqLen)
+    {
+        int nLayers = _config.NumHiddenLayers;
+        int totalPerLayerDim = nLayers * _perLayerDim;
+        uint totalElements = seqLen * (uint)totalPerLayerDim;
+        ulong perLayerBytes = (ulong)(totalElements * sizeof(float));
+
+        string plEmbedName = _tensorPrefix + "embed_tokens_per_layer.weight";
+        var plTable = _weights.GetTensor(plEmbedName);
+
+        // FP16 embedding lookup → FP32 output [seq, nLayers * plDim]
+        _ops.EmbeddingFP16(plTable.Buffer, _scratch.TokenIdBuf, _scratch.PerLayerEmbed,
+            seqLen, (uint)totalPerLayerDim, plTable.ByteSize, perLayerBytes);
+
+        // Scale by sqrt(perLayerDim)
+        float perLayerEmbedScale = MathF.Sqrt(_perLayerDim);
+        _ops.InsertBarrier();
+        _ops.Scale(_scratch.PerLayerEmbed, _scratch.PerLayerEmbed,
+            totalElements, perLayerEmbedScale, perLayerBytes);
+    }
+
+    /// <summary>
+    /// GPU BF16 per-layer embedding lookup: reads embed_tokens_per_layer (BF16) directly on GPU.
+    /// BF16→FP32 dequant happens in shader via uintBitsToFloat(u &lt;&lt; 16).
+    /// Must be called inside BeginBatch.
+    /// </summary>
+    private void PreparePerLayerEmbedBF16(uint seqLen)
+    {
+        int nLayers = _config.NumHiddenLayers;
+        int totalPerLayerDim = nLayers * _perLayerDim;
+        uint totalElements = seqLen * (uint)totalPerLayerDim;
+        ulong perLayerBytes = (ulong)(totalElements * sizeof(float));
+
+        string plEmbedName = _tensorPrefix + "embed_tokens_per_layer.weight";
+        var plTable = _weights.GetTensor(plEmbedName);
+
+        // BF16 embedding lookup → FP32 output [seq, nLayers * plDim]
+        _ops.EmbeddingBF16(plTable.Buffer, _scratch.TokenIdBuf, _scratch.PerLayerEmbed,
+            seqLen, (uint)totalPerLayerDim, plTable.ByteSize, perLayerBytes);
+
+        // Scale by sqrt(perLayerDim)
+        float perLayerEmbedScale = MathF.Sqrt(_perLayerDim);
+        _ops.InsertBarrier();
+        _ops.Scale(_scratch.PerLayerEmbed, _scratch.PerLayerEmbed,
+            totalElements, perLayerEmbedScale, perLayerBytes);
+    }
+
+    /// <summary>
+    /// GPU Q8_0 per-layer embedding lookup: reads embed_tokens_per_layer (Q8_0 split layout) on GPU.
+    /// Q8_0→FP32 dequant via embedding_q8_0 shader.
+    /// Must be called inside BeginBatch.
+    /// </summary>
+    private void PreparePerLayerEmbedQ8_0(uint seqLen)
+    {
+        int nLayers = _config.NumHiddenLayers;
+        int totalPerLayerDim = nLayers * _perLayerDim;
+        uint totalElements = seqLen * (uint)totalPerLayerDim;
+        ulong perLayerBytes = (ulong)(totalElements * sizeof(float));
+
+        string plEmbedName = _tensorPrefix + "embed_tokens_per_layer.weight";
+        var plTable = _weights.GetTensor(plEmbedName);
+
+        // Q8_0 split layout embedding lookup → FP32 output [seq, nLayers * plDim]
+        _ops.EmbeddingQ8_0(plTable.Buffer, _scratch.TokenIdBuf, _scratch.PerLayerEmbed,
+            seqLen, (uint)totalPerLayerDim, plTable.ByteSize, perLayerBytes,
+            plTable.Q8_0QuantWordOffset, (uint)_config.VocabSize);
+
+        // Scale by sqrt(perLayerDim)
+        float perLayerEmbedScale = MathF.Sqrt(_perLayerDim);
+        _ops.InsertBarrier();
+        _ops.Scale(_scratch.PerLayerEmbed, _scratch.PerLayerEmbed,
+            totalElements, perLayerEmbedScale, perLayerBytes);
+    }
+
+    /// <summary>
+    /// GPU compute part of per-layer input preparation:
+    /// projection, norm, combine with embedding. Runs inside batch.
+    /// </summary>
+    private void PreparePerLayerInputsGpu(uint seqLen, ulong hiddenBytes)
+    {
+        int nLayers = _config.NumHiddenLayers;
+        int totalPerLayerDim = nLayers * _perLayerDim;
+        uint totalElements = seqLen * (uint)totalPerLayerDim;
+        ulong perLayerBytes = (ulong)(totalElements * sizeof(float));
+        _ops.InsertBarrier(); // HiddenA from embedding
+        LinearProjection(_tensorPrefix + "per_layer_model_projection",
+            _scratch.HiddenA, _scratch.PerLayerProj,
+            seqLen, (uint)totalPerLayerDim, (uint)_config.HiddenSize,
+            hiddenBytes, perLayerBytes);
+
+        // Scale by 1/sqrt(hidden_size)
+        _ops.InsertBarrier();
+        _ops.Scale(_scratch.PerLayerProj, _scratch.PerLayerProj,
+            totalElements, _perLayerModelProjectionScale, perLayerBytes);
+
+        // 3. RMSNorm with per_layer_projection_norm weight [perLayerDim]
+        //    Processing unit: [seq * nLayers, perLayerDim]
+        var normW = _weights.GetTensor(_tensorPrefix + "per_layer_projection_norm.weight");
+        _ops.InsertBarrier();
+        _ops.RmsNorm(_scratch.PerLayerProj, normW.Buffer, _scratch.PerLayerProj,
+            seqLen * (uint)nLayers, (uint)_perLayerDim, _config.RmsNormEps,
+            perLayerBytes, normW.ByteSize, perLayerBytes);
+
+        // 4. combined = (projection + embedding) * per_layer_input_scale
+        _ops.InsertBarrier();
+        _ops.ResidualAdd(_scratch.PerLayerProj, _scratch.PerLayerEmbed, _scratch.PerLayerCombined,
+            totalElements, perLayerBytes);
+        _ops.InsertBarrier();
+        _ops.Scale(_scratch.PerLayerCombined, _scratch.PerLayerCombined,
+            totalElements, _perLayerInputScale, perLayerBytes);
+    }
+
+    private void RunTransformerLayer(int layer, uint seqLen, uint posOffset, ulong hiddenBytes)
+    {
+        string prefix = $"{_tensorPrefix}layers.{layer}";
+        uint hiddenSize = (uint)_config.HiddenSize;
+        bool isFullAttn = _config.LayerTypes is not null &&
+                          layer < _config.LayerTypes.Length &&
+                          _config.LayerTypes[layer] == "full_attention";
+        int headDim = isFullAttn ? (_config.GlobalHeadDim ?? _config.HeadDim * 2) : _config.HeadDim;
+        uint numQHeads = (uint)_config.NumAttentionHeads;
+        uint numKvHeads = (uint)_config.NumKeyValueHeads;
+        uint slidingWindow = isFullAttn ? 0u : (uint)_config.SlidingWindow;
+        bool isKvShared = _kvCache.IsSharedLayer(layer);
+
+        // RoPE parameters
+        float ropeTheta = isFullAttn ? _config.FullRopeTheta : _config.SlidingRopeTheta;
+        // With freq_factors (GGUF): ropeDim = head_dim (all dims rotated, freq_factors handle proportional)
+        // Without (SafeTensors): ropeDim = head_dim * partial_rotary_factor (only partial dims rotated)
+        uint ropeDim = (_hasFreqFactors && isFullAttn)
+            ? (uint)headDim
+            : isFullAttn ? (uint)(headDim * _config.FullPartialRotaryFactor) : (uint)headDim;
+
+        // ─── Pre-Attention Norm ───
+        var inputNorm = _weights.GetTensor($"{prefix}.input_layernorm.weight");
+        // Fused RmsNorm+Projection: each projection normalizes HiddenA inline (decode only)
+        bool fuseAttnNorm = seqLen == 1 && !DebugForceSlowDecode && !_isGptq && !_q8_0Embedding && !DebugDisableAttention;
+        // BF16 fused path
+        bool fuseAttnBF16 = fuseAttnNorm;
+        // Q8_0 fused: disabled (Q8_1 DP4a path is faster; INT8 is ~16x FP32 throughput)
+        bool fuseAttnQ8_0 = false;
+
+        // Q8_1 MV path: quantize activation once, reuse for multiple Q8_0 GEMVs via dotPacked4x8EXT
+        bool useQ8_1Mv = _q8_0Embedding && seqLen == 1 && !DebugForceSlowDecode;
+
+        // Fused RmsNorm+Q8_1: disabled (parallelism collapse — single WG of 32 threads)
+        bool fuseNormQuantize = false;
+
+        _ops.InsertBarrier(); // B1: HiddenA from previous layer
+        if (!fuseAttnNorm && !fuseNormQuantize)
+        {
+            _ops.RmsNorm(_scratch.HiddenA, inputNorm.Buffer, _scratch.NormOut,
+                seqLen, hiddenSize, _config.RmsNormEps,
+                hiddenBytes, inputNorm.ByteSize, hiddenBytes);
+        }
+
+        if (!DebugDisableAttention)
+        {
+        // ─── QKV Projection ───
+        uint qDim = numQHeads * (uint)headDim;
+        uint kvDim = numKvHeads * (uint)headDim;
+        ulong qBytes = (ulong)(seqLen * qDim * sizeof(float));
+        ulong kvBytes = (ulong)(seqLen * kvDim * sizeof(float));
+
+        if (fuseAttnBF16)
+        {
+            // Fused BF16: HiddenA + inputNorm → QBuf directly, no B2 needed
+            var qw = _weights.GetTensor($"{prefix}.self_attn.q_proj.weight");
+            _ops.RmsNormGemmTransBBF16MV(_scratch.HiddenA, inputNorm.Buffer, qw.Buffer, _scratch.QBuf,
+                qDim, hiddenSize, _config.RmsNormEps,
+                hiddenBytes, inputNorm.ByteSize, qw.ByteSize, qBytes);
+
+            if (!isKvShared)
+            {
+                var kw = _weights.GetTensor($"{prefix}.self_attn.k_proj.weight");
+                _ops.RmsNormGemmTransBBF16MV(_scratch.HiddenA, inputNorm.Buffer, kw.Buffer, _scratch.KBuf,
+                    kvDim, hiddenSize, _config.RmsNormEps,
+                    hiddenBytes, inputNorm.ByteSize, kw.ByteSize, kvBytes);
+                var vw = _weights.GetTensor($"{prefix}.self_attn.v_proj.weight");
+                _ops.RmsNormGemmTransBBF16MV(_scratch.HiddenA, inputNorm.Buffer, vw.Buffer, _scratch.VBuf,
+                    kvDim, hiddenSize, _config.RmsNormEps,
+                    hiddenBytes, inputNorm.ByteSize, vw.ByteSize, kvBytes);
+            }
+        }
+        else if (fuseAttnQ8_0)
+        {
+            // Fused Q8_0: HiddenA + inputNorm → QBuf directly, no B2 needed
+            var qw = _weights.GetTensor($"{prefix}.self_attn.q_proj.weight");
+            _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, inputNorm.Buffer, qw.Buffer, _scratch.QBuf,
+                qDim, hiddenSize, _config.RmsNormEps,
+                hiddenBytes, inputNorm.ByteSize, qw.ByteSize, qBytes, qw.Q8_0QuantWordOffset);
+
+            if (!isKvShared)
+            {
+                var kw = _weights.GetTensor($"{prefix}.self_attn.k_proj.weight");
+                _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, inputNorm.Buffer, kw.Buffer, _scratch.KBuf,
+                    kvDim, hiddenSize, _config.RmsNormEps,
+                    hiddenBytes, inputNorm.ByteSize, kw.ByteSize, kvBytes, kw.Q8_0QuantWordOffset);
+                var vw = _weights.GetTensor($"{prefix}.self_attn.v_proj.weight");
+                _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, inputNorm.Buffer, vw.Buffer, _scratch.VBuf,
+                    kvDim, hiddenSize, _config.RmsNormEps,
+                    hiddenBytes, inputNorm.ByteSize, vw.ByteSize, kvBytes, vw.Q8_0QuantWordOffset);
+            }
+        }
+        else
+        {
+            // Q is always computed
+            _ops.InsertBarrier(); // B2: NormOut / HiddenA from input norm
+            if (useQ8_1Mv)
+            {
+                if (fuseNormQuantize)
+                {
+                    // Fused RmsNorm + Q8_1 quantize: HiddenA → ActQ8_1 (single dispatch)
+                    _ops.RmsNormQuantizeQ8_1(_scratch.HiddenA, inputNorm.Buffer, _scratch.ActQ8_1,
+                        hiddenSize, _config.RmsNormEps,
+                        hiddenBytes, inputNorm.ByteSize, _scratch.ActQ8_1Size);
+                }
+                else
+                {
+                    // Separate: NormOut → ActQ8_1
+                    QuantizeActivation(_scratch.NormOut, hiddenSize, hiddenBytes);
+                }
+                _ops.InsertBarrier();
+                LinearProjectionQ8_1($"{prefix}.self_attn.q_proj", _scratch.QBuf,
+                    qDim, hiddenSize, qBytes);
+            }
+            else
+            {
+                LinearProjection($"{prefix}.self_attn.q_proj", _scratch.NormOut, _scratch.QBuf,
+                    seqLen, qDim, hiddenSize, hiddenBytes, qBytes);
+            }
+        }
+
+        var qNorm = _weights.GetTensor($"{prefix}.self_attn.q_norm.weight");
+        bool useFF = _hasFreqFactors && isFullAttn; // proportional RoPE with freq_factors
+        // Fused prefill: NormTransposeRoPE produces [H, S, D] directly in AttnOut buffer
+        bool fusePrefillTranspose = seqLen > 1 && !DebugForceSlowDecode;
+        _ops.InsertBarrier(); // B3: QBuf from Q projection
+        if (seqLen == 1 && !DebugForceSlowDecode)
+        {
+            // Decode: fused Q RMSNorm + RoPE in single dispatch
+            if (useFF)
+            {
+                var ff = _weights.GetTensor(_tensorPrefix + "rope_freqs.weight");
+                _ops.RmsNormRoPEFF(_scratch.QBuf, qNorm.Buffer, _scratch.QBuf, ff.Buffer,
+                    numQHeads, (uint)headDim, _config.RmsNormEps,
+                    ropeDim, ropeTheta, posOffset,
+                    qBytes, qNorm.ByteSize, qBytes, ff.ByteSize);
+            }
+            else
+            {
+                _ops.RmsNormRoPE(_scratch.QBuf, qNorm.Buffer, _scratch.QBuf,
+                    numQHeads, (uint)headDim, _config.RmsNormEps,
+                    ropeDim, ropeTheta, posOffset,
+                    qBytes, qNorm.ByteSize, qBytes);
+            }
+        }
+        else if (fusePrefillTranspose)
+        {
+            // Fused prefill: Norm + Transpose + RoPE in one dispatch → output to AttnOut [H, S, D]
+            if (useFF)
+            {
+                var ff = _weights.GetTensor(_tensorPrefix + "rope_freqs.weight");
+                _ops.NormTransposeRoPEFF(_scratch.QBuf, qNorm.Buffer, _scratch.AttnOut, ff.Buffer,
+                    numQHeads, seqLen, (uint)headDim, _config.RmsNormEps,
+                    ropeDim, ropeTheta, posOffset,
+                    qBytes, qNorm.ByteSize, qBytes, ff.ByteSize);
+            }
+            else
+            {
+                _ops.NormTransposeRoPE(_scratch.QBuf, qNorm.Buffer, _scratch.AttnOut,
+                    numQHeads, seqLen, (uint)headDim, _config.RmsNormEps,
+                    ropeDim, ropeTheta, posOffset,
+                    qBytes, qNorm.ByteSize, qBytes);
+            }
+        }
+
+        if (!isKvShared)
+        {
+            if (!fuseAttnNorm)
+            {
+                if (useQ8_1Mv)
+                {
+                    // Reuse ActQ8_1 from Q projection quantization
+                    LinearProjectionQ8_1($"{prefix}.self_attn.k_proj", _scratch.KBuf,
+                        kvDim, hiddenSize, kvBytes);
+                    LinearProjectionQ8_1($"{prefix}.self_attn.v_proj", _scratch.VBuf,
+                        kvDim, hiddenSize, kvBytes);
+                }
+                else
+                {
+                    // Non-fused: K/V proj reads NormOut (independent of Q path, no barrier needed)
+                    LinearProjection($"{prefix}.self_attn.k_proj", _scratch.NormOut, _scratch.KBuf,
+                        seqLen, kvDim, hiddenSize, hiddenBytes, kvBytes);
+                    LinearProjection($"{prefix}.self_attn.v_proj", _scratch.NormOut, _scratch.VBuf,
+                        seqLen, kvDim, hiddenSize, hiddenBytes, kvBytes);
+                }
+            }
+
+            // K per-head RMSNorm + KV Cache Update
+            var kNorm = _weights.GetTensor($"{prefix}.self_attn.k_norm.weight");
+            var (kC, vC, _, _, maxSeqC, cacheSizeC) = _kvCache.GetLayerCache(layer);
+
+            // Fused decode path: NormRoPE writes directly to KV cache (saves 2 dispatches + 1 barrier)
+            bool fuseKvNormCache = seqLen == 1 && !DebugForceSlowDecode && TqKvCache is null;
+
+            // B4 barrier covers all Q/K/V projections (merged with B3 for fused path)
+            if (!fuseAttnNorm)
+                _ops.InsertBarrier(); // B4: KBuf/VBuf from K/V projections (non-fused only; fused uses B3)
+
+            if (fuseKvNormCache)
+            {
+                // Decode: fused K RMSNorm + RoPE → KCache directly (no intermediate KBuf write)
+                if (useFF)
+                {
+                    var ff = _weights.GetTensor(_tensorPrefix + "rope_freqs.weight");
+                    _ops.RmsNormRoPEKvCacheFF(_scratch.KBuf, kNorm.Buffer, kC, ff.Buffer,
+                        numKvHeads, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset, maxSeqC,
+                        kvBytes, kNorm.ByteSize, cacheSizeC, ff.ByteSize);
+                }
+                else
+                {
+                    _ops.RmsNormRoPEKvCache(_scratch.KBuf, kNorm.Buffer, kC,
+                        numKvHeads, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset, maxSeqC,
+                        kvBytes, kNorm.ByteSize, cacheSizeC);
+                }
+
+                // V: fused RMSNorm → VCache directly (ropeDim=0, no RoPE)
+                _ops.RmsNormRoPEKvCache(_scratch.VBuf, _onesBuffer, vC,
+                    numKvHeads, (uint)headDim, _config.RmsNormEps,
+                    0, 0.0f, posOffset, maxSeqC,
+                    kvBytes, (ulong)(headDim * sizeof(float)), cacheSizeC);
+                // No B5 barrier needed — fused norm+cache dispatches handle everything
+            }
+            else if (seqLen == 1 && !DebugForceSlowDecode)
+            {
+                // Decode with TQ: separate norm + cache copy (TQ needs KBuf/VBuf for encoding)
+                if (useFF)
+                {
+                    var ff = _weights.GetTensor(_tensorPrefix + "rope_freqs.weight");
+                    _ops.RmsNormRoPEFF(_scratch.KBuf, kNorm.Buffer, _scratch.KBuf, ff.Buffer,
+                        numKvHeads, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset,
+                        kvBytes, kNorm.ByteSize, kvBytes, ff.ByteSize);
+                }
+                else
+                {
+                    _ops.RmsNormRoPE(_scratch.KBuf, kNorm.Buffer, _scratch.KBuf,
+                        numKvHeads, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset,
+                        kvBytes, kNorm.ByteSize, kvBytes);
+                }
+                _ops.RmsNorm(_scratch.VBuf, _onesBuffer, _scratch.VBuf,
+                    seqLen * numKvHeads, (uint)headDim, _config.RmsNormEps,
+                    kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
+
+                _ops.InsertBarrier(); // B5: K/V after norm/RoPE
+                _ops.KvCacheCopy(_scratch.KBuf, kC, numKvHeads, seqLen,
+                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                _ops.KvCacheCopy(_scratch.VBuf, vC, numKvHeads, seqLen,
+                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+
+                TqKvCache!.WriteKV(_scratch.KBuf, _scratch.VBuf, layer,
+                    numKvHeads, seqLen, (uint)headDim, posOffset, kvBytes);
+            }
+            else if (fusePrefillTranspose)
+            {
+                // Fused prefill: Norm + Transpose + RoPE for K → GateBuf [H, S, D]
+                if (useFF)
+                {
+                    var ff = _weights.GetTensor(_tensorPrefix + "rope_freqs.weight");
+                    _ops.NormTransposeRoPEFF(_scratch.KBuf, kNorm.Buffer, _scratch.GateBuf, ff.Buffer,
+                        numKvHeads, seqLen, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset,
+                        kvBytes, kNorm.ByteSize, kvBytes, ff.ByteSize);
+                }
+                else
+                {
+                    _ops.NormTransposeRoPE(_scratch.KBuf, kNorm.Buffer, _scratch.GateBuf,
+                        numKvHeads, seqLen, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset,
+                        kvBytes, kNorm.ByteSize, kvBytes);
+                }
+                _ops.NormTransposeRoPE(_scratch.VBuf, _onesBuffer, _scratch.UpBuf,
+                    numKvHeads, seqLen, (uint)headDim, _config.RmsNormEps,
+                    0, 0.0f, 0,
+                    kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
+
+                _ops.InsertBarrier(); // B5: K/V after fused transpose
+                _ops.KvCacheCopy(_scratch.GateBuf, kC, numKvHeads, seqLen,
+                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                _ops.KvCacheCopy(_scratch.UpBuf, vC, numKvHeads, seqLen,
+                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+            }
+            else
+            {
+                // Fallback: non-fused K/V normalization (DebugForceSlowDecode)
+                if (useFF)
+                {
+                    var ff = _weights.GetTensor(_tensorPrefix + "rope_freqs.weight");
+                    _ops.RmsNormRoPEFF(_scratch.KBuf, kNorm.Buffer, _scratch.KBuf, ff.Buffer,
+                        numKvHeads, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset,
+                        kvBytes, kNorm.ByteSize, kvBytes, ff.ByteSize);
+                }
+                else
+                {
+                    _ops.RmsNormRoPE(_scratch.KBuf, kNorm.Buffer, _scratch.KBuf,
+                        numKvHeads, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset,
+                        kvBytes, kNorm.ByteSize, kvBytes);
+                }
+                _ops.RmsNorm(_scratch.VBuf, _onesBuffer, _scratch.VBuf,
+                    seqLen * numKvHeads, (uint)headDim, _config.RmsNormEps,
+                    kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
+
+                _ops.InsertBarrier(); // B5
+                _ops.KvCacheCopy(_scratch.KBuf, kC, numKvHeads, seqLen,
+                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                _ops.KvCacheCopy(_scratch.VBuf, vC, numKvHeads, seqLen,
+                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+            }
+        }
+
+        // ─── Attention Score ─── (shared layers use source layer's KV cache)
+        Buffer kCacheAttn, vCacheAttn;
+        uint maxSeqAttn;
+        ulong cacheSizeAttn;
+        bool useTqSharpening = false;
+        if (TqKvCache is not null && seqLen == 1)
+        {
+            // Decode: use TQ decompressed for full-attention, standard for SWA
+            uint kvLenDec = posOffset + seqLen;
+            var dec = TqKvCache.DecompressForAttention(layer, kvLenDec);
+            if (dec.HasValue)
+            {
+                // Full attention layer: use TQ-decompressed KV + sharpening
+                kCacheAttn = dec.Value.KBuf;
+                vCacheAttn = dec.Value.VBuf;
+                maxSeqAttn = dec.Value.MaxSeqLen;
+                cacheSizeAttn = dec.Value.CacheSize;
+                useTqSharpening = true;
+            }
+            else
+            {
+                // SWA layer: use standard FP32 KV cache
+                var lc = _kvCache.GetLayerCache(layer);
+                kCacheAttn = lc.Item1;
+                vCacheAttn = lc.Item2;
+                maxSeqAttn = lc.Item5;
+                cacheSizeAttn = lc.Item6;
+            }
+        }
+        else
+        {
+            // Prefill or no TQ: use standard FP32 KV cache (deferred quantization)
+            var lc = _kvCache.GetLayerCache(layer);
+            kCacheAttn = lc.Item1;
+            vCacheAttn = lc.Item2;
+            maxSeqAttn = lc.Item5;
+            cacheSizeAttn = lc.Item6;
+        }
+        uint kvLen = posOffset + seqLen;
+        ulong scoresBytes = (ulong)(numQHeads * seqLen * kvLen * sizeof(float));
+        EnsureScoresBuffer(scoresBytes);
+
+        // Attention sharpening: alpha(N) = 1 + c * sqrt(ln(N)) for TQ layers
+        float attnScaling = 1.0f;
+        if (useTqSharpening && TqKvCache is not null && kvLen > 1)
+        {
+            float c = TqKvCache.SharpeningC;
+            attnScaling = 1.0f + c * MathF.Sqrt(MathF.Log(kvLen));
+        }
+
+        ulong attnOutBytes = (ulong)(numQHeads * seqLen * (uint)headDim * sizeof(float));
+
+        _ops.InsertBarrier(); // B6: KCache/VCache from copies + TQ decode
+        if (seqLen == 1 && !DebugForceSlowDecode)
+        {
+            // Fused attention decode: score + softmax + value in single dispatch
+            _ops.FusedAttentionDecode(_scratch.QBuf, kCacheAttn, vCacheAttn, _scratch.AttnOut,
+                numQHeads, numKvHeads, kvLen, (uint)headDim,
+                attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                qBytes, cacheSizeAttn, cacheSizeAttn, attnOutBytes);
+        }
+        else if (fusePrefillTranspose)
+        {
+            // Flash Attention prefill: fused score + online softmax + value (single dispatch)
+            // Q is in AttnOut [H, S, D] from NormTransposeRoPE.
+            // Output to QBuf [S, H, D] (seq-first) — no reverse transpose needed.
+            // Note: Gemma models pre-scale Q via query_pre_attn_scalar, so no 1/sqrt(D) needed.
+            _ops.FlashAttentionPrefill(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf,
+                numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                attnOutBytes, cacheSizeAttn, cacheSizeAttn, qBytes);
+        }
+        else
+        {
+            // Debug slow decode: separate score/softmax/value dispatches
+            Buffer qForAttn = _scratch.QBuf;
+            _ops.AttentionScore(qForAttn, kCacheAttn, _scratch.ScoresBuf,
+                numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                slidingWindow, posOffset, maxSeqAttn,
+                qBytes, cacheSizeAttn, scoresBytes, attnScaling);
+
+            _ops.InsertBarrier(); // ScoresBuf from AttentionScore
+            _ops.SoftmaxBatched(_scratch.ScoresBuf, _scratch.ScoresBuf,
+                numQHeads * seqLen, kvLen, scoresBytes);
+
+            _ops.InsertBarrier(); // ScoresBuf after softmax
+            _ops.AttentionValue(_scratch.ScoresBuf, vCacheAttn, _scratch.AttnOut,
+                numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                maxSeqAttn,
+                scoresBytes, cacheSizeAttn, attnOutBytes);
+        }
+
+        // Transpose AttnOut: [H, S, D] -> [S, H, D] for output projection
+        // Flash attention already outputs [S, H, D] to QBuf — skip transpose.
+        if (!fusePrefillTranspose && (seqLen > 1 || DebugForceSlowDecode))
+        {
+            _ops.InsertBarrier(); // AttnOut from AttentionValue
+            TransposeInPlace(_scratch.AttnOut, numQHeads, seqLen, (uint)headDim, 1, attnOutBytes);
+        }
+
+        // ─── Output Projection ───
+        // Flash attention writes [S, H, D] to QBuf; otherwise AttnOut has [S, H, D].
+        Buffer attnOutputForProj = fusePrefillTranspose ? _scratch.QBuf : _scratch.AttnOut;
+        _ops.InsertBarrier(); // B7: AttnOut from attention
+        if (useQ8_1Mv)
+        {
+            QuantizeActivation(attnOutputForProj, qDim, attnOutBytes);
+            _ops.InsertBarrier();
+            LinearProjectionQ8_1($"{prefix}.self_attn.o_proj", _scratch.ProjOut,
+                hiddenSize, qDim, hiddenBytes);
+        }
+        else
+        {
+            LinearProjection($"{prefix}.self_attn.o_proj", attnOutputForProj, _scratch.ProjOut,
+                seqLen, hiddenSize, qDim, attnOutBytes, hiddenBytes);
+        }
+
+        // ─── Post-Attention Norm + Residual (fused) ───
+        _ops.InsertBarrier(); // B8: ProjOut from O projection
+        var postAttnNorm = _weights.GetTensor($"{prefix}.post_attention_layernorm.weight");
+        _ops.RmsNormResidual(_scratch.ProjOut, postAttnNorm.Buffer, _scratch.HiddenA, _scratch.HiddenB,
+            seqLen, hiddenSize, _config.RmsNormEps,
+            hiddenBytes, postAttnNorm.ByteSize, hiddenBytes, hiddenBytes);
+        SwapHidden();  // HiddenA = hidden + attention output
+        } // end DebugDisableAttention
+
+        // ─── Debug Readback ───
+        if (layer == DebugReadbackLayer && !DebugDisableAttention)
+        {
+            uint qDim2 = numQHeads * (uint)headDim;
+            uint kvDim2 = numKvHeads * (uint)headDim;
+
+            // End batch to flush GPU work, then read back
+            _ops.EndBatch();
+
+            // Read Q (first head, first position)
+            var qData = _buf.DebugReadDeviceBuffer(_scratch.QBuf, (int)(qDim2 * seqLen));
+            Console.WriteLine($"  [DBG L{layer}] Q[0,0..4]: [{qData[0]:G5}, {qData[1]:G5}, {qData[2]:G5}, {qData[3]:G5}]");
+            Console.WriteLine($"  [DBG L{layer}] Q stats: min={qData.Min():G5}, max={qData.Max():G5}, rms={MathF.Sqrt(qData.Select(x => x * x).Average()):G5}");
+
+            // Read K (first head, first position)
+            var kData = _buf.DebugReadDeviceBuffer(_scratch.KBuf, (int)(kvDim2 * seqLen));
+            Console.WriteLine($"  [DBG L{layer}] K[0,0..4]: [{kData[0]:G5}, {kData[1]:G5}, {kData[2]:G5}, {kData[3]:G5}]");
+            Console.WriteLine($"  [DBG L{layer}] K stats: min={kData.Min():G5}, max={kData.Max():G5}, rms={MathF.Sqrt(kData.Select(x => x * x).Average()):G5}");
+
+            // Read V (first head, first position)
+            var vData = _buf.DebugReadDeviceBuffer(_scratch.VBuf, (int)(kvDim2 * seqLen));
+            Console.WriteLine($"  [DBG L{layer}] V[0,0..4]: [{vData[0]:G5}, {vData[1]:G5}, {vData[2]:G5}, {vData[3]:G5}]");
+            Console.WriteLine($"  [DBG L{layer}] V stats: min={vData.Min():G5}, max={vData.Max():G5}, rms={MathF.Sqrt(vData.Select(x => x * x).Average()):G5}");
+
+            // Read NormOut (input to Q/K/V projections)
+            var normData = _buf.DebugReadDeviceBuffer(_scratch.NormOut, (int)(hiddenSize * seqLen));
+            Console.WriteLine($"  [DBG L{layer}] NormOut[0,0..4]: [{normData[0]:G5}, {normData[1]:G5}, {normData[2]:G5}, {normData[3]:G5}]");
+            Console.WriteLine($"  [DBG L{layer}] NormOut stats: min={normData.Min():G5}, max={normData.Max():G5}, rms={MathF.Sqrt(normData.Select(x => x * x).Average()):G5}");
+
+            // Read attention output (after o_proj, before post-attention norm)
+            var projData = _buf.DebugReadDeviceBuffer(_scratch.ProjOut, (int)(hiddenSize * seqLen));
+            Console.WriteLine($"  [DBG L{layer}] ProjOut[0,0..4]: [{projData[0]:G5}, {projData[1]:G5}, {projData[2]:G5}, {projData[3]:G5}]");
+            Console.WriteLine($"  [DBG L{layer}] ProjOut(last tok)[0..4]: [{projData[(int)((seqLen-1)*hiddenSize)]:G5}, {projData[(int)((seqLen-1)*hiddenSize+1)]:G5}, {projData[(int)((seqLen-1)*hiddenSize+2)]:G5}, {projData[(int)((seqLen-1)*hiddenSize+3)]:G5}]");
+            Console.WriteLine($"  [DBG L{layer}] ProjOut stats: min={projData.Min():G5}, max={projData.Max():G5}, rms={MathF.Sqrt(projData.Select(x => x * x).Average()):G5}");
+
+            // Read attention scores (first head, last query position)
+            uint kvLen2 = posOffset + seqLen;
+            int scoresCount = (int)(numQHeads * seqLen * kvLen2);
+            var scoresData = _buf.DebugReadDeviceBuffer(_scratch.ScoresBuf, scoresCount);
+            // Scores for head 0, last query position
+            int lastQScoreStart = (int)((seqLen - 1) * kvLen2); // head 0
+            Console.Write($"  [DBG L{layer}] Scores[h0,last_q]: [");
+            for (int i = 0; i < Math.Min(5, (int)kvLen2); i++)
+                Console.Write($"{scoresData[lastQScoreStart + i]:G4}{(i < 4 ? ", " : "")}");
+            Console.WriteLine($"...] (sum={scoresData.AsSpan(lastQScoreStart, (int)kvLen2).ToArray().Sum():G5})");
+
+            // Restart batch for remaining work
+            _ops.BeginBatch();
+        }
+
+        // ─── Pre-Feedforward Norm ───
+        if (!DebugDisableMLP)
+        {
+        var preFFNorm = _weights.GetTensor($"{prefix}.pre_feedforward_layernorm.weight");
+        bool fuseMlpNorm = seqLen == 1 && !DebugForceSlowDecode && !_isGptq && !_q8_0Embedding;
+        bool fuseMlpBF16 = fuseMlpNorm;
+        bool fuseMlpQ8_0 = false;
+
+        _ops.InsertBarrier(); // B9: HiddenA from post-attention norm
+        if (!fuseMlpNorm && !fuseNormQuantize)
+        {
+            _ops.RmsNorm(_scratch.HiddenA, preFFNorm.Buffer, _scratch.NormOut,
+                seqLen, hiddenSize, _config.RmsNormEps,
+                hiddenBytes, preFFNorm.ByteSize, hiddenBytes);
+        }
+
+        // ─── MLP Block ───
+        uint interSize = (uint)_config.IntermediateSize;
+        ulong interBytes = (ulong)(seqLen * interSize * sizeof(float));
+
+        if (fuseMlpBF16)
+        {
+            // Fused BF16 RmsNorm+Projection: gate/up normalize HiddenA inline (no B10)
+            var gw = _weights.GetTensor($"{prefix}.mlp.gate_proj.weight");
+            _ops.RmsNormGemmTransBBF16MV(_scratch.HiddenA, preFFNorm.Buffer, gw.Buffer, _scratch.GateBuf,
+                interSize, hiddenSize, _config.RmsNormEps,
+                hiddenBytes, preFFNorm.ByteSize, gw.ByteSize, interBytes);
+            var uw = _weights.GetTensor($"{prefix}.mlp.up_proj.weight");
+            _ops.RmsNormGemmTransBBF16MV(_scratch.HiddenA, preFFNorm.Buffer, uw.Buffer, _scratch.UpBuf,
+                interSize, hiddenSize, _config.RmsNormEps,
+                hiddenBytes, preFFNorm.ByteSize, uw.ByteSize, interBytes);
+        }
+        else if (fuseMlpQ8_0)
+        {
+            // Fused Q8_0 RmsNorm+Projection: gate/up normalize HiddenA inline (no B10)
+            var gw = _weights.GetTensor($"{prefix}.mlp.gate_proj.weight");
+            _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, preFFNorm.Buffer, gw.Buffer, _scratch.GateBuf,
+                interSize, hiddenSize, _config.RmsNormEps,
+                hiddenBytes, preFFNorm.ByteSize, gw.ByteSize, interBytes, gw.Q8_0QuantWordOffset);
+            var uw = _weights.GetTensor($"{prefix}.mlp.up_proj.weight");
+            _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, preFFNorm.Buffer, uw.Buffer, _scratch.UpBuf,
+                interSize, hiddenSize, _config.RmsNormEps,
+                hiddenBytes, preFFNorm.ByteSize, uw.ByteSize, interBytes, uw.Q8_0QuantWordOffset);
+        }
+        else
+        {
+            _ops.InsertBarrier(); // B10: NormOut / HiddenA from pre-FFN norm
+            if (useQ8_1Mv)
+            {
+                if (fuseNormQuantize)
+                {
+                    // Fused RmsNorm + Q8_1 quantize: HiddenA → ActQ8_1 (single dispatch)
+                    _ops.RmsNormQuantizeQ8_1(_scratch.HiddenA, preFFNorm.Buffer, _scratch.ActQ8_1,
+                        hiddenSize, _config.RmsNormEps,
+                        hiddenBytes, preFFNorm.ByteSize, _scratch.ActQ8_1Size);
+                }
+                else
+                {
+                    QuantizeActivation(_scratch.NormOut, hiddenSize, hiddenBytes);
+                }
+                _ops.InsertBarrier();
+                LinearProjectionQ8_1($"{prefix}.mlp.gate_proj", _scratch.GateBuf,
+                    interSize, hiddenSize, interBytes);
+                // up_proj reuses ActQ8_1 from NormOut — no barrier/requantize needed
+                LinearProjectionQ8_1($"{prefix}.mlp.up_proj", _scratch.UpBuf,
+                    interSize, hiddenSize, interBytes);
+            }
+            else
+            {
+                LinearProjection($"{prefix}.mlp.gate_proj", _scratch.NormOut, _scratch.GateBuf,
+                    seqLen, interSize, hiddenSize, hiddenBytes, interBytes);
+                // up_proj reads NormOut (not GateBuf) — no barrier needed
+                LinearProjection($"{prefix}.mlp.up_proj", _scratch.NormOut, _scratch.UpBuf,
+                    seqLen, interSize, hiddenSize, hiddenBytes, interBytes);
+            }
+        }
+
+        // Fused GeLU + ElementwiseMul: GateBuf = gelu(GateBuf) * UpBuf
+        _ops.InsertBarrier(); // B11: GateBuf + UpBuf from gate/up projections
+        if (useQ8_1Mv)
+        {
+            // Fused GeLUMul + Q8_1 quantize (multi-WG): saves 1 dispatch + 1 barrier
+            _ops.GeLUMulQuantizeQ8_1(_scratch.GateBuf, _scratch.UpBuf, _scratch.ActQ8_1,
+                seqLen * interSize, interBytes, interBytes, _scratch.ActQ8_1Size);
+            _ops.InsertBarrier();
+            LinearProjectionQ8_1($"{prefix}.mlp.down_proj", _scratch.ProjOut,
+                hiddenSize, interSize, hiddenBytes);
+        }
+        else
+        {
+            _ops.GeLUMul(_scratch.GateBuf, _scratch.UpBuf, _scratch.GateBuf,
+                seqLen * interSize, interBytes, interBytes, interBytes);
+
+            _ops.InsertBarrier(); // B12: GateBuf from GeLUMul
+            LinearProjection($"{prefix}.mlp.down_proj", _scratch.GateBuf, _scratch.ProjOut,
+                seqLen, hiddenSize, interSize, interBytes, hiddenBytes);
+        }
+
+        // ─── Post-Feedforward Norm + Residual (fused) + Layer Scalar ───
+        _ops.InsertBarrier(); // B13: ProjOut from down projection
+        var postFFNorm = _weights.GetTensor($"{prefix}.post_feedforward_layernorm.weight");
+        _ops.RmsNormResidual(_scratch.ProjOut, postFFNorm.Buffer, _scratch.HiddenA, _scratch.HiddenB,
+            seqLen, hiddenSize, _config.RmsNormEps,
+            hiddenBytes, postFFNorm.ByteSize, hiddenBytes, hiddenBytes); // scale=1.0 (default)
+        SwapHidden();  // HiddenA = hidden state after MLP
+        }
+
+        // ─── Layer Scalar (original path for isolation test) ───
+        float layerScalar = _layerScalars[layer];
+        if (layerScalar != 1.0f)
+        {
+            _ops.InsertBarrier(); // B18: HiddenA from post-FFN norm
+            _ops.Scale(_scratch.HiddenA, _scratch.HiddenA, seqLen * hiddenSize, layerScalar, hiddenBytes);
+        }
+
+        // ─── Per-Layer Input ───
+        bool skipPerLayer = DebugDisablePerLayerInput || (DebugDisablePerLayerInputDecode && seqLen == 1);
+        if (_hasPerLayerInput && !skipPerLayer)
+        {
+            uint plDim = (uint)_perLayerDim;
+            ulong plBytes = (ulong)(seqLen * plDim * sizeof(float));
+            ulong combinedBytes = (ulong)((long)seqLen * _config.NumHiddenLayers * plDim * sizeof(float));
+
+            // Extract this layer's per_layer_input slice: [seq, nLayers, plDim] -> [seq, plDim]
+            _ops.InsertBarrier(); // B14: HiddenA from post-FFN norm
+            _ops.SlicePerLayer(_scratch.PerLayerCombined, _scratch.PerLayerSlice,
+                seqLen, (uint)_config.NumHiddenLayers, plDim, (uint)layer,
+                combinedBytes, plBytes);
+
+            // gate: hidden → plDim
+            // per_layer_input_gate reads HiddenA, writes PerLayerGateOut
+            // independent of SlicePerLayer (reads PerLayerCombined, writes PerLayerSlice)
+            LinearProjection($"{prefix}.per_layer_input_gate", _scratch.HiddenA, _scratch.PerLayerGateOut,
+                seqLen, plDim, hiddenSize, hiddenBytes, plBytes);
+
+            // Fused GeLU + ElementwiseMul: PerLayerGateOut = gelu(PerLayerGateOut) * PerLayerSlice
+            _ops.InsertBarrier(); // B15: PerLayerGateOut + PerLayerSlice
+            _ops.GeLUMul(_scratch.PerLayerGateOut, _scratch.PerLayerSlice, _scratch.PerLayerGateOut,
+                seqLen * plDim, plBytes, plBytes, plBytes);
+
+            // projection: plDim → hidden
+            _ops.InsertBarrier(); // B16: PerLayerGateOut from GeLUMul
+            LinearProjection($"{prefix}.per_layer_projection", _scratch.PerLayerGateOut, _scratch.ProjOut,
+                seqLen, hiddenSize, plDim, plBytes, hiddenBytes);
+
+            // post_per_layer_input_norm + Residual add + layer_scalar (fused)
+            _ops.InsertBarrier(); // B17: ProjOut from per-layer projection
+            var postPLNorm = _weights.GetTensor($"{prefix}.post_per_layer_input_norm.weight");
+            _ops.RmsNormResidual(_scratch.ProjOut, postPLNorm.Buffer, _scratch.HiddenA, _scratch.HiddenB,
+                seqLen, hiddenSize, _config.RmsNormEps,
+                hiddenBytes, postPLNorm.ByteSize, hiddenBytes, hiddenBytes);
+            SwapHidden();
+        }
+    }
+
+    private void UploadTokenIds(ReadOnlySpan<int> tokenIds)
+    {
+        Span<uint> uids = tokenIds.Length <= 256
+            ? stackalloc uint[tokenIds.Length]
+            : new uint[tokenIds.Length];
+        for (int i = 0; i < tokenIds.Length; i++)
+            uids[i] = (uint)tokenIds[i];
+
+        _buf.UploadToBuffer(_scratch.TokenIdMem, uids);
+    }
+
+    private void SwapHidden()
+    {
+        (_scratch.HiddenA, _scratch.HiddenB) = (_scratch.HiddenB, _scratch.HiddenA);
+        (_scratch.HiddenAMem, _scratch.HiddenBMem) = (_scratch.HiddenBMem, _scratch.HiddenAMem);
+    }
+
+    /// <summary>
+    /// In-place transpose via temp buffer: buf -> TransposeTmp -> buf
+    /// </summary>
+    private void TransposeInPlace(Buffer buf, uint numHeads, uint seqLen, uint headDim,
+        uint direction, ulong bufferSize)
+    {
+        _ops.TransposeHeads(buf, _scratch.TransposeTmp, numHeads, seqLen, headDim, direction, bufferSize);
+        _ops.CopyBufferInBatch(_scratch.TransposeTmp, buf, bufferSize);
+    }
+
+    /// <summary>
+    /// Quantize float32 activation vector to Q8_1 format in ActQ8_1 scratch buffer.
+    /// Must be followed by InsertBarrier() before using ActQ8_1 in LinearProjectionQ8_1.
+    /// </summary>
+    private void QuantizeActivation(Buffer input, uint K, ulong inputBytes)
+    {
+        _ops.QuantizeQ8_1(input, _scratch.ActQ8_1, K, inputBytes, _scratch.ActQ8_1Size);
+    }
+
+    /// <summary>
+    /// Q8_0 × Q8_1 projection using dotPacked4x8EXT. Requires prior QuantizeActivation + barrier.
+    /// Only valid for M=1 decode path with Q8_0 weights.
+    /// </summary>
+    private void LinearProjectionQ8_1(string weightPrefix, Buffer output,
+        uint N, uint K, ulong outputBytes)
+    {
+        var w = _weights.GetTensor($"{weightPrefix}.weight");
+        _ops.GemmQ8_0Q8_1(_scratch.ActQ8_1, w.Buffer, output, N, K,
+            _scratch.ActQ8_1Size, w.ByteSize, outputBytes, w.Q8_0QuantWordOffset);
+    }
+
+    /// <summary>
+    /// Q8_0 × float MV via inline Q8_1 quantization + DP4a (dotPacked4x8EXT).
+    /// No separate quantize dispatch needed — activation is quantized inline in the shader.
+    /// Only valid for M=1 decode path with Q8_0 weights.
+    /// </summary>
+    private void LinearProjectionDp4a(string weightPrefix, Buffer input, Buffer output,
+        uint N, uint K, ulong inputBytes, ulong outputBytes)
+    {
+        var w = _weights.GetTensor($"{weightPrefix}.weight");
+        _ops.GemmQ8_0Dp4a(input, w.Buffer, output, N, K,
+            inputBytes, w.ByteSize, outputBytes, w.Q8_0QuantWordOffset);
+    }
+
+    private void LinearProjection(string weightPrefix, Buffer input, Buffer output,
+        uint M, uint N, uint K, ulong inputBytes, ulong outputBytes)
+    {
+        if (_isGptq && _weights.HasTensor($"{weightPrefix}.qweight"))
+        {
+            var qw = _weights.GetTensor($"{weightPrefix}.qweight");
+            var sc = _weights.GetTensor($"{weightPrefix}.scales");
+            var qz = _weights.GetTensor($"{weightPrefix}.qzeros");
+
+            if (M == 1 && (_config.Quantization?.GroupSize ?? 0) > 0)
+            {
+                // Fast path: no g_idx read, tiled shared memory, higher occupancy
+                _ops.GemmGptqFast(input, qw.Buffer, sc.Buffer, qz.Buffer, output,
+                    M, N, K, (uint)_config.Quantization!.GroupSize,
+                    inputBytes, qw.ByteSize, sc.ByteSize, qz.ByteSize, outputBytes);
+            }
+            else
+            {
+                var gi = _weights.GetTensor($"{weightPrefix}.g_idx");
+                _ops.GemmGptq(input, qw.Buffer, sc.Buffer, qz.Buffer, gi.Buffer, output,
+                    M, N, K,
+                    inputBytes, qw.ByteSize, sc.ByteSize, qz.ByteSize, gi.ByteSize, outputBytes);
+            }
+        }
+        else
+        {
+            var w = _weights.GetTensor($"{weightPrefix}.weight");
+            if (w.IsQ8_0)
+                _ops.GemmQ8_0(input, w.Buffer, output,
+                    M, N, K, inputBytes, w.ByteSize, outputBytes, w.Q8_0QuantWordOffset);
+            else if (w.IsBF16)
+                _ops.GemmTransBBF16(input, w.Buffer, output,
+                    M, N, K, inputBytes, w.ByteSize, outputBytes);
+            else if (w.IsFP16)
+                _ops.GemmTransBFP16(input, w.Buffer, output,
+                    M, N, K, inputBytes, w.ByteSize, outputBytes);
+            else
+                _ops.GemmTransB(input, w.Buffer, output,
+                    M, N, K, inputBytes, w.ByteSize, outputBytes);
+        }
+    }
+
+    private void EnsureScoresBuffer(ulong requiredSize)
+    {
+        if (_scratch.ScoresSize >= requiredSize) return;
+
+        if (_scratch.ScoresBuf.Handle != 0)
+            _buf.DestroyBuffer(_scratch.ScoresBuf, _scratch.ScoresMem);
+
+        (_scratch.ScoresBuf, _scratch.ScoresMem) = _buf.CreateDeviceBuffer(requiredSize);
+        _scratch.ScoresSize = requiredSize;
+    }
+
+    private void CreateOnesBuffer(int maxHeadDim)
+    {
+        ulong size = (ulong)(maxHeadDim * sizeof(float));
+        (_onesBuffer, _onesMem) = _buf.CreateBuffer(size,
+            BufferUsageFlags.StorageBufferBit,
+            MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+        Span<float> ones = new float[maxHeadDim];
+        ones.Fill(1.0f);
+        _buf.UploadToBuffer(_onesMem, ones);
+    }
+
+    private ScratchBuffers AllocateScratchBuffers(ModelConfig config, int maxSeqLen, int globalHeadDim)
+    {
+        uint hidden = (uint)config.HiddenSize;
+        uint maxSeq = (uint)maxSeqLen;
+        uint qDim = (uint)config.NumAttentionHeads * (uint)Math.Max(config.HeadDim, globalHeadDim);
+        uint kvDim = (uint)config.NumKeyValueHeads * (uint)Math.Max(config.HeadDim, globalHeadDim);
+        uint interSize = (uint)config.IntermediateSize;
+
+        ulong hiddenBytes = (ulong)(maxSeq * hidden * sizeof(float));
+        ulong qBytes = (ulong)(maxSeq * qDim * sizeof(float));
+        ulong kvBytes = (ulong)(maxSeq * kvDim * sizeof(float));
+        ulong interBytes = (ulong)(maxSeq * interSize * sizeof(float));
+        ulong logitsBytes = (ulong)((long)config.VocabSize * sizeof(float));
+        ulong tokenIdBytes = (ulong)(maxSeq * sizeof(uint));
+
+        var s = new ScratchBuffers();
+
+        (s.HiddenA, s.HiddenAMem) = _buf.CreateDeviceBuffer(hiddenBytes);
+        (s.HiddenB, s.HiddenBMem) = _buf.CreateDeviceBuffer(hiddenBytes);
+        (s.NormOut, s.NormOutMem) = _buf.CreateDeviceBuffer(hiddenBytes);
+        (s.QBuf, s.QBufMem) = _buf.CreateDeviceBuffer(qBytes);
+        (s.KBuf, s.KBufMem) = _buf.CreateDeviceBuffer(kvBytes);
+        (s.VBuf, s.VBufMem) = _buf.CreateDeviceBuffer(kvBytes);
+        (s.AttnOut, s.AttnOutMem) = _buf.CreateDeviceBuffer(qBytes);
+        (s.TransposeTmp, s.TransposeTmpMem) = _buf.CreateDeviceBuffer(qBytes); // same size as Q (largest to transpose)
+        (s.ProjOut, s.ProjOutMem) = _buf.CreateDeviceBuffer(hiddenBytes);
+        (s.GateBuf, s.GateBufMem) = _buf.CreateDeviceBuffer(interBytes);
+        (s.UpBuf, s.UpBufMem) = _buf.CreateDeviceBuffer(interBytes);
+        (s.LastHidden, s.LastHiddenMem) = _buf.CreateBuffer(
+            (ulong)(config.HiddenSize * sizeof(float)),
+            BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferDstBit,
+            MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+
+        (s.LogitsBuf, s.LogitsMem) = _buf.CreateBuffer(logitsBytes,
+            BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferSrcBit,
+            MemoryPropertyFlags.DeviceLocalBit);
+        (s.LogitsStagingBuf, s.LogitsStagingMem) = _buf.CreateBuffer(logitsBytes,
+            BufferUsageFlags.TransferDstBit,
+            MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCachedBit);
+        // Persistently map staging buffer to avoid per-token Map/Unmap overhead
+        s.LogitsStagingMapped = _buf.PersistentMap(s.LogitsStagingMem, logitsBytes);
+        (s.TokenIdBuf, s.TokenIdMem) = _buf.CreateBuffer(tokenIdBytes,
+            BufferUsageFlags.StorageBufferBit,
+            MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+
+        // ArgMax scratch buffer: ceil(vocabSize/1024) * 8 bytes (val+idx pairs)
+        // HOST_VISIBLE for direct readback of final argmax result
+        uint argMaxWG = ((uint)config.VocabSize + 1023) / 1024;
+        s.ArgMaxScratchSize = (ulong)(argMaxWG * 8);
+        (s.ArgMaxScratchBuf, s.ArgMaxScratchMem) = _buf.CreateBuffer(
+            s.ArgMaxScratchSize,
+            BufferUsageFlags.StorageBufferBit,
+            MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+
+        // Pre-allocate scores buffer for max KV length
+        // numQHeads * maxSeq * maxSeq * sizeof(float) — covers both prefill and decode
+        ulong maxScoresBytes = (ulong)(config.NumAttentionHeads * maxSeq * maxSeq * sizeof(float));
+        (s.ScoresBuf, s.ScoresMem) = _buf.CreateDeviceBuffer(maxScoresBytes);
+        s.ScoresSize = maxScoresBytes;
+
+        // Per-layer input buffers
+        int perLayerDim = config.HiddenSizePerLayerInput;
+        if (perLayerDim > 0)
+        {
+            int nLayers = config.NumHiddenLayers;
+            ulong perLayerTotalBytes = (ulong)((long)maxSeq * nLayers * perLayerDim * sizeof(float));
+            ulong perLayerSliceBytes = (ulong)(maxSeq * perLayerDim * sizeof(float));
+
+            // PerLayerEmbed: device-local when embed_tokens_per_layer is on GPU (written by compute shader),
+            // host-visible when CPU path (written by CPU upload)
+            string plName = _tensorPrefix + "embed_tokens_per_layer.weight";
+            bool plOnGpu = _weights.HasTensor(plName);
+            if (plOnGpu)
+                (s.PerLayerEmbed, s.PerLayerEmbedMem) = _buf.CreateDeviceBuffer(perLayerTotalBytes);
+            else
+                (s.PerLayerEmbed, s.PerLayerEmbedMem) = _buf.CreateBuffer(perLayerTotalBytes,
+                    BufferUsageFlags.StorageBufferBit,
+                    MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
+            (s.PerLayerProj, s.PerLayerProjMem) = _buf.CreateDeviceBuffer(perLayerTotalBytes);
+            (s.PerLayerCombined, s.PerLayerCombinedMem) = _buf.CreateDeviceBuffer(perLayerTotalBytes);
+            (s.PerLayerSlice, s.PerLayerSliceMem) = _buf.CreateDeviceBuffer(perLayerSliceBytes);
+            (s.PerLayerGateOut, s.PerLayerGateOutMem) = _buf.CreateDeviceBuffer(perLayerSliceBytes);
+        }
+
+        // Q8_1 activation scratch buffer for dotPacked4x8EXT GEMV path
+        // Max activation size = max(hidden_size, intermediate_size)
+        uint maxActDim = Math.Max(hidden, interSize);
+        // Q8_1 layout: K/4 uint32 (quants) + K/32 float32 (scales) = K*1.125 bytes
+        s.ActQ8_1Size = (ulong)(maxActDim / 4 + maxActDim / 32) * sizeof(uint);
+        (s.ActQ8_1, s.ActQ8_1Mem) = _buf.CreateDeviceBuffer(s.ActQ8_1Size);
+
+        // For layer scalar CPU download
+        return s;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        _kvCache.Dispose();
+        TqKvCache?.Dispose();
+        _buf.DestroyBuffer(_onesBuffer, _onesMem);
+        DestroyScratchBuffers();
+    }
+
+    private void DestroyScratchBuffers()
+    {
+        _buf.DestroyBuffer(_scratch.HiddenA, _scratch.HiddenAMem);
+        _buf.DestroyBuffer(_scratch.HiddenB, _scratch.HiddenBMem);
+        _buf.DestroyBuffer(_scratch.NormOut, _scratch.NormOutMem);
+        _buf.DestroyBuffer(_scratch.QBuf, _scratch.QBufMem);
+        _buf.DestroyBuffer(_scratch.KBuf, _scratch.KBufMem);
+        _buf.DestroyBuffer(_scratch.VBuf, _scratch.VBufMem);
+        _buf.DestroyBuffer(_scratch.AttnOut, _scratch.AttnOutMem);
+        _buf.DestroyBuffer(_scratch.TransposeTmp, _scratch.TransposeTmpMem);
+        _buf.DestroyBuffer(_scratch.ProjOut, _scratch.ProjOutMem);
+        _buf.DestroyBuffer(_scratch.GateBuf, _scratch.GateBufMem);
+        _buf.DestroyBuffer(_scratch.UpBuf, _scratch.UpBufMem);
+        _buf.DestroyBuffer(_scratch.LastHidden, _scratch.LastHiddenMem);
+        _buf.DestroyBuffer(_scratch.LogitsBuf, _scratch.LogitsMem);
+        // Unmap persistently mapped staging buffer before destroy
+        if (_scratch.LogitsStagingMapped is not null)
+            _buf.PersistentUnmap(_scratch.LogitsStagingMem);
+        _buf.DestroyBuffer(_scratch.LogitsStagingBuf, _scratch.LogitsStagingMem);
+        _buf.DestroyBuffer(_scratch.TokenIdBuf, _scratch.TokenIdMem);
+        _buf.DestroyBuffer(_scratch.ArgMaxScratchBuf, _scratch.ArgMaxScratchMem);
+        if (_scratch.ScoresBuf.Handle != 0)
+            _buf.DestroyBuffer(_scratch.ScoresBuf, _scratch.ScoresMem);
+
+        if (_hasPerLayerInput)
+        {
+            _buf.DestroyBuffer(_scratch.PerLayerEmbed, _scratch.PerLayerEmbedMem);
+            _buf.DestroyBuffer(_scratch.PerLayerProj, _scratch.PerLayerProjMem);
+            _buf.DestroyBuffer(_scratch.PerLayerCombined, _scratch.PerLayerCombinedMem);
+            _buf.DestroyBuffer(_scratch.PerLayerSlice, _scratch.PerLayerSliceMem);
+            _buf.DestroyBuffer(_scratch.PerLayerGateOut, _scratch.PerLayerGateOutMem);
+        }
+
+        if (_scratch.ActQ8_1.Handle != 0)
+            _buf.DestroyBuffer(_scratch.ActQ8_1, _scratch.ActQ8_1Mem);
+    }
+
+    private class ScratchBuffers
+    {
+        public Buffer HiddenA, HiddenB;
+        public DeviceMemory HiddenAMem, HiddenBMem;
+        public Buffer NormOut;
+        public DeviceMemory NormOutMem;
+        public Buffer QBuf, KBuf, VBuf;
+        public DeviceMemory QBufMem, KBufMem, VBufMem;
+        public Buffer AttnOut;
+        public DeviceMemory AttnOutMem;
+        public Buffer ProjOut;
+        public DeviceMemory ProjOutMem;
+        public Buffer GateBuf, UpBuf;
+        public DeviceMemory GateBufMem, UpBufMem;
+        public Buffer LastHidden;
+        public DeviceMemory LastHiddenMem;
+        public Buffer ScoresBuf;
+        public DeviceMemory ScoresMem;
+        public ulong ScoresSize;
+        public Buffer LogitsBuf;
+        public DeviceMemory LogitsMem;
+        public Buffer LogitsStagingBuf;
+        public DeviceMemory LogitsStagingMem;
+        public unsafe void* LogitsStagingMapped; // Persistently mapped pointer
+        public Buffer TokenIdBuf;
+        public DeviceMemory TokenIdMem;
+
+        // GPU-side argmax scratch buffer
+        public Buffer ArgMaxScratchBuf;
+        public DeviceMemory ArgMaxScratchMem;
+        public ulong ArgMaxScratchSize;
+
+        // Per-layer input buffers
+        public Buffer PerLayerEmbed;
+        public DeviceMemory PerLayerEmbedMem;
+        public Buffer PerLayerProj;
+        public DeviceMemory PerLayerProjMem;
+        public Buffer PerLayerCombined;
+        public DeviceMemory PerLayerCombinedMem;
+        public Buffer PerLayerSlice;
+        public DeviceMemory PerLayerSliceMem;
+        public Buffer PerLayerGateOut;
+        public DeviceMemory PerLayerGateOutMem;
+        public Buffer TransposeTmp;
+        public DeviceMemory TransposeTmpMem;
+
+        // Q8_1 activation quantization scratch buffers
+        public Buffer ActQ8_1;       // Q8_1 packed quants + scales
+        public DeviceMemory ActQ8_1Mem;
+        public ulong ActQ8_1Size;    // allocated size in bytes
+    }
+}
+
+/// <summary>
+/// Vision embedding injection parameters for multimodal forward pass.
+/// </summary>
+public readonly record struct VisionInject(
+    Buffer Buffer,
+    ulong ByteSize,
+    int StartPos,
+    int Count);

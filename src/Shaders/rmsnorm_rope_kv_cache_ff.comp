@@ -1,0 +1,71 @@
+#version 450
+
+// Fused RMSNorm + RoPE + KV Cache Write with freq_factors (decode only, seqLen=1)
+// Same as rmsnorm_rope_kv_cache.comp but divides each pair's frequency by freq_factors[pair_idx]
+// Eliminates separate kv_cache_copy dispatch + barrier.
+// Each workgroup processes one head.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer InputBuffer  { float input_data[];  };
+layout(set = 0, binding = 1) readonly  buffer WeightBuffer { float weight[];      };
+layout(set = 0, binding = 2)           buffer CacheBuffer  { float cache_data[];  };
+layout(set = 0, binding = 3) readonly  buffer FreqFactors  { float freq_factors[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint dim;           // head_dim
+    float eps;          // RMSNorm epsilon
+    uint ropeDim;       // dimensions to apply RoPE
+    float theta;        // RoPE base frequency
+    uint posOffset;     // absolute position (token index)
+    uint maxSeqLen;     // cache stride per head
+};
+
+shared float shared_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint base = head * dim;
+    uint cacheBase = head * maxSeqLen * dim + posOffset * dim;
+
+    // Step 1: compute sum of squares for RMSNorm
+    float localSum = 0.0;
+    for (uint i = tid; i < dim; i += 256) {
+        float v = input_data[base + i];
+        localSum += v * v;
+    }
+    shared_sum[tid] = localSum;
+    barrier();
+
+    // Parallel reduction
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) shared_sum[tid] += shared_sum[tid + s];
+        barrier();
+    }
+
+    float rms = sqrt(shared_sum[0] / float(dim) + eps);
+
+    // Step 2: Apply norm + RoPE for pairs within ropeDim (NeoX half-interleaved)
+    uint halfRope = ropeDim / 2;
+    for (uint p = tid; p < halfRope; p += 256) {
+        uint i0 = p;
+        uint i1 = p + halfRope;
+        float n0 = (input_data[base + i0] / rms) * weight[i0];
+        float n1 = (input_data[base + i1] / rms) * weight[i1];
+
+        float ff = freq_factors[p];
+        float freq = 1.0 / (pow(theta, float(p * 2) / float(ropeDim)) * ff);
+        float angle = float(posOffset) * freq;
+        float cv = cos(angle);
+        float sv = sin(angle);
+
+        cache_data[cacheBase + i0] = n0 * cv - n1 * sv;
+        cache_data[cacheBase + i1] = n0 * sv + n1 * cv;
+    }
+
+    // Step 3: Elements outside ropeDim: just normalize (no rotation)
+    for (uint i = ropeDim + tid; i < dim; i += 256) {
+        cache_data[cacheBase + i] = (input_data[base + i] / rms) * weight[i];
+    }
+}

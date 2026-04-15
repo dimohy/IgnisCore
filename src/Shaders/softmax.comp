@@ -1,0 +1,59 @@
+#version 450
+
+// Softmax: output[i] = exp(input[i] - max) / sum(exp(input[j] - max))
+// Safe: max를 먼저 빼서 overflow 방지
+// 각 workgroup이 하나의 행을 처리한다.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer InputBuffer  { float input_data[];  };
+layout(set = 0, binding = 1) buffer OutputBuffer { float output_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint dim;       // 행 차원
+};
+
+shared float shared_val[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint base_offset = row * dim;
+
+    // 1단계: max 찾기
+    float local_max = -1.0 / 0.0; // -inf
+    for (uint i = tid; i < dim; i += 256) {
+        local_max = max(local_max, input_data[base_offset + i]);
+    }
+    shared_val[tid] = local_max;
+    barrier();
+
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            shared_val[tid] = max(shared_val[tid], shared_val[tid + s]);
+        }
+        barrier();
+    }
+    float row_max = shared_val[0];
+
+    // 2단계: exp(x - max) 합산
+    float local_sum = 0.0;
+    for (uint i = tid; i < dim; i += 256) {
+        local_sum += exp(input_data[base_offset + i] - row_max);
+    }
+    shared_val[tid] = local_sum;
+    barrier();
+
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            shared_val[tid] += shared_val[tid + s];
+        }
+        barrier();
+    }
+    float row_sum = shared_val[0];
+
+    // 3단계: 정규화
+    for (uint i = tid; i < dim; i += 256) {
+        output_data[base_offset + i] = exp(input_data[base_offset + i] - row_max) / row_sum;
+    }
+}

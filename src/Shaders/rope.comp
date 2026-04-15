@@ -1,0 +1,55 @@
+#version 450
+
+// RoPE (Rotary Position Embedding)
+// 지원 모드:
+//   - sliding: theta=10000, rope_dim=head_dim (전체 차원에 적용)
+//   - full:    theta=1000000, rope_dim=head_dim*partial (partial=0.25 → 25% 차원만 회전)
+// 입력: Q 또는 K 벡터 [num_heads, seq_len, head_dim]
+// pos_offset: 시퀀스 내 위치 오프셋
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer InputBuffer  { float input_data[];  };
+layout(set = 0, binding = 1) buffer OutputBuffer { float output_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_heads;
+    uint seq_len;
+    uint head_dim;
+    uint rope_dim;      // RoPE가 적용되는 차원 수 (head_dim 또는 head_dim*partial)
+    float theta;        // 기저 주파수 (10000 또는 1000000)
+    uint pos_offset;    // 위치 오프셋
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total_pairs = num_heads * seq_len * (rope_dim / 2);
+    if (idx >= total_pairs) return;
+
+    // idx → (head, pos, pair_idx) 분해
+    uint pair_idx = idx % (rope_dim / 2);
+    uint remainder = idx / (rope_dim / 2);
+    uint pos = remainder % seq_len;
+    uint head = remainder / seq_len;
+
+    // NeoX half-interleaved dimension layout: pair k rotates (src[k], src[k + ropeDim/2])
+    uint half_rope = rope_dim / 2;
+    uint base_offset = (head * seq_len + pos) * head_dim;
+    uint i0 = base_offset + pair_idx;
+    uint i1 = base_offset + pair_idx + half_rope;
+
+    // RoPE frequency: exponent uses 2*pair_idx/rope_dim (same formula, NeoX indexing)
+    float freq = 1.0 / pow(theta, float(pair_idx * 2) / float(rope_dim));
+    float angle = float(pos + pos_offset) * freq;
+    float cos_val = cos(angle);
+    float sin_val = sin(angle);
+
+    // 회전 적용
+    float x0 = input_data[i0];
+    float x1 = input_data[i1];
+    output_data[i0] = x0 * cos_val - x1 * sin_val;
+    output_data[i1] = x0 * sin_val + x1 * cos_val;
+
+    // RoPE 범위 밖의 차원은 그대로 복사 (첫 호출 시에만)
+    // 참고: rope_dim < head_dim인 경우, 나머지 차원은 별도로 복사해야 함
+}

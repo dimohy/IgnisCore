@@ -1,0 +1,71 @@
+#version 450
+
+// TurboQuant Unpack: Decompress packed TurboQuant data into FP32 arrays.
+// Input:  compressed uint buffer (bit-packed MSE indices + QJL signs + norms)
+// Output: centroid_values [numVecs, dim] - looked-up codebook values
+//         norms [numVecs, 2] - [l2_norm, residual_norm]
+//         sign_values [numVecs, dim] - QJL signs (+1.0 or -1.0), zero if QJL disabled
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer CompressedBuf { uint compressed[]; };
+layout(set = 0, binding = 1) readonly buffer CodebookBuf { float codebook[]; };
+layout(set = 0, binding = 2) writeonly buffer CentroidOut { float centroid_out[]; };
+layout(set = 0, binding = 3) writeonly buffer NormOut { float norm_out[]; };
+layout(set = 0, binding = 4) writeonly buffer SignOut { float sign_out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numVecs;          // total vectors to unpack
+    uint dim;              // vector dimension (256 or 512)
+    uint mseBitWidth;      // bits per MSE index (1-4)
+    uint qjlEnabled;       // 1 = TurboQuant_prod, 0 = TurboQuant_mse
+    uint compUintStride;   // stride per vector in uint elements
+    uint mseUintOffset;    // uint offset to MSE indices within vector
+    uint qjlUintOffset;    // uint offset to QJL sign bits within vector
+    uint numCentroids;     // 2^mseBitWidth
+    uint baseUintOffset;   // base uint offset into compressed buffer (for per-head dispatch)
+};
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint vecIdx = gid / dim;
+    uint coordIdx = gid % dim;
+
+    if (vecIdx >= numVecs) return;
+
+    uint vecBase = baseUintOffset + vecIdx * compUintStride;
+
+    // Extract norms (only once per vector, at coordIdx == 0)
+    if (coordIdx == 0) {
+        float l2Norm = uintBitsToFloat(compressed[vecBase]);
+        float resNorm = qjlEnabled != 0 ? uintBitsToFloat(compressed[vecBase + 1]) : 0.0;
+        norm_out[vecIdx * 2] = l2Norm;
+        norm_out[vecIdx * 2 + 1] = resNorm;
+    }
+
+    // Unpack MSE index for this coordinate
+    uint mseBitOffset = coordIdx * mseBitWidth;
+    uint mseUintIdx = mseBitOffset / 32u;
+    uint mseBitInUint = mseBitOffset % 32u;
+    uint mseBase = vecBase + mseUintOffset;
+
+    uint rawVal = compressed[mseBase + mseUintIdx] >> mseBitInUint;
+    if (mseBitInUint + mseBitWidth > 32u) {
+        rawVal |= compressed[mseBase + mseUintIdx + 1u] << (32u - mseBitInUint);
+    }
+    uint idx = rawVal & ((1u << mseBitWidth) - 1u);
+
+    // Codebook lookup
+    centroid_out[vecIdx * dim + coordIdx] = codebook[min(idx, numCentroids - 1u)];
+
+    // Unpack QJL sign bit
+    if (qjlEnabled != 0) {
+        uint qjlBase = vecBase + qjlUintOffset;
+        uint qjlUintIdx = coordIdx / 32u;
+        uint qjlBitInUint = coordIdx % 32u;
+        uint signBit = (compressed[qjlBase + qjlUintIdx] >> qjlBitInUint) & 1u;
+        sign_out[vecIdx * dim + coordIdx] = signBit != 0 ? 1.0 : -1.0;
+    } else {
+        sign_out[vecIdx * dim + coordIdx] = 0.0;
+    }
+}

@@ -1,0 +1,65 @@
+#version 450
+
+// Vision 2D RoPE: apply rotary position embedding using per-patch (x, y) coordinates.
+// First half of head_dim pairs use x position, second half use y position.
+//
+// Input:  [num_heads, num_patches, head_dim]
+// PosIds: [num_patches, 2] — (x, y) per patch
+// Output: [num_heads, num_patches, head_dim]
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer InputBuffer  { float input_data[];  };
+layout(set = 0, binding = 1) buffer OutputBuffer { float output_data[]; };
+layout(set = 0, binding = 2) readonly buffer PosBuffer { int pos_ids[]; };  // [num_patches * 2]
+
+layout(push_constant) uniform PushConstants {
+    uint num_heads;
+    uint num_patches;
+    uint head_dim;
+    float theta;  // base frequency (100.0 for vision)
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint half_dim = head_dim / 2;
+    uint total_pairs = num_heads * num_patches * half_dim;
+    if (idx >= total_pairs) return;
+
+    // Decompose idx → (head, patch, pair_idx)
+    uint pair_idx = idx % half_dim;
+    uint rem = idx / half_dim;
+    uint patchIdx = rem % num_patches;
+    uint head = rem / num_patches;
+
+    // Determine if this pair uses x or y position
+    // First quarter of head_dim (pairs 0..head_dim/4-1) use x, rest use y
+    uint quarter_dim = head_dim / 4;
+    int position;
+    uint local_pair;
+    if (pair_idx < quarter_dim) {
+        position = pos_ids[patchIdx * 2];      // x coordinate
+        local_pair = pair_idx;
+    } else {
+        position = pos_ids[patchIdx * 2 + 1];  // y coordinate
+        local_pair = pair_idx - quarter_dim;
+    }
+
+    // Compute rotation angle
+    float freq = 1.0 / pow(theta, float(local_pair * 2) / float(half_dim));
+    float angle = float(position) * freq;
+    float cos_val = cos(angle);
+    float sin_val = sin(angle);
+
+    // Vector offsets
+    uint base_offset = (head * num_patches + patchIdx) * head_dim;
+    uint dim_offset = pair_idx * 2;
+    uint i0 = base_offset + dim_offset;
+    uint i1 = base_offset + dim_offset + 1;
+
+    // Apply rotation
+    float x0 = input_data[i0];
+    float x1 = input_data[i1];
+    output_data[i0] = x0 * cos_val - x1 * sin_val;
+    output_data[i1] = x0 * sin_val + x1 * cos_val;
+}

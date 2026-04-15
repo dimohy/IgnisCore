@@ -1,0 +1,90 @@
+#version 450
+
+// Q8_0 tiled GEMM (prefill, M>1): C = A × B_q8_0^T — Split Layout v2
+// A: [M, K] float32,  B: [N, K] Q8_0 split layout,  C: [M, N] float32
+//
+// Split layout buffer:
+//   [scales: FP16 packed as uint16, ceil(totalBlocks/2) uint32]
+//   [quants: int8 packed 4 per uint32, totalElements/4 uint32]
+//
+// Tiled with shared memory, TILE_SIZE = 16
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_data[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;     // must be multiple of 32
+    uint quantOffset;  // uint32 offset where quant section starts
+};
+
+// Read a single dequantized element from Q8_0 weight matrix B[row, col]
+float readQ8_0(uint row, uint col) {
+    uint blocks_per_row = K >> 5u;
+    uint block_in_row = col >> 5u;
+    uint K4 = K >> 2u;
+
+    // Scale: FP16 at index (row * blocks_per_row + block_in_row)
+    uint s_abs = row * blocks_per_row + block_in_row;
+    uint s_word = s_abs >> 1u;
+    vec2 s_pair = unpackHalf2x16(B_data[s_word]);
+    float scale = ((s_abs & 1u) == 0u) ? s_pair.x : s_pair.y;
+
+    // Quant: int8 at quant section offset
+    uint q_idx = quantOffset + row * K4 + (col >> 2u);
+    uint packed = B_data[q_idx];
+    uint byte_idx = col & 3u;
+    int quant = bitfieldExtract(int(packed), int(byte_idx * 8u), 8);
+
+    return scale * float(quant);
+}
+
+const uint TILE_SIZE = 16u;
+
+shared float tileA[TILE_SIZE][TILE_SIZE];
+shared float tileB[TILE_SIZE][TILE_SIZE];
+
+void main() {
+    uint row = gl_GlobalInvocationID.y;  // m index
+    uint col = gl_GlobalInvocationID.x;  // n index
+    uint localRow = gl_LocalInvocationID.y;
+    uint localCol = gl_LocalInvocationID.x;
+
+    float sum = 0.0;
+    uint numTiles = (K + TILE_SIZE - 1u) / TILE_SIZE;
+
+    for (uint t = 0u; t < numTiles; t++) {
+        // Load tile from A: A[row, t*TILE + localCol]
+        uint aCol = t * TILE_SIZE + localCol;
+        if (row < M && aCol < K) {
+            tileA[localRow][localCol] = A[row * K + aCol];
+        } else {
+            tileA[localRow][localCol] = 0.0;
+        }
+
+        // Load tile from B^T: B[col, t*TILE + localRow]
+        uint bRow = t * TILE_SIZE + localRow;
+        if (col < N && bRow < K) {
+            tileB[localRow][localCol] = readQ8_0(col, bRow);
+        } else {
+            tileB[localRow][localCol] = 0.0;
+        }
+
+        barrier();
+
+        // Accumulate tile product
+        for (uint k = 0u; k < TILE_SIZE; k++) {
+            sum += tileA[localRow][k] * tileB[k][localCol];
+        }
+
+        barrier();
+    }
+
+    if (row < M && col < N) {
+        C[row * N + col] = sum;
+    }
+}

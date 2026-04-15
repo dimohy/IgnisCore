@@ -1,0 +1,27 @@
+#version 450
+
+// Fused GeLU + ElementwiseMul: output[i] = gelu(gate[i]) * up[i]
+// Eliminates one dispatch + barrier per MLP block.
+// GeLU uses tanh approximation (gelu_pytorch_tanh).
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer GateBuffer { float gate_data[]; };
+layout(set = 0, binding = 1) readonly  buffer UpBuffer   { float up_data[];   };
+layout(set = 0, binding = 2) writeonly buffer OutBuffer   { float out_data[];  };
+
+layout(push_constant) uniform PushConstants {
+    uint count;
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= count) return;
+
+    float x = gate_data[idx];
+    // sqrt(2/pi) ~ 0.7978845608
+    float inner = 0.7978845608 * (x + 0.044715 * x * x * x);
+    float g = 0.5 * x * (1.0 + tanh(inner));
+
+    out_data[idx] = g * up_data[idx];
+}

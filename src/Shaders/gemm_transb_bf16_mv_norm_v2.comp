@@ -1,0 +1,84 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused RmsNorm + BF16 Matrix-Vector Multiply v2 (M=1 decode)
+// C[n] = sum_k( rmsnorm(A, norm_weight)[k] * bf16_to_fp32(B[n, k]) )
+//
+// v2 design: HIGH OCCUPANCY, MINIMAL SHARED MEMORY
+//   - 32×4 = 128 threads, 4 output rows per WG
+//   - Only 16 bytes shared memory (cross-subgroup RMS reduction)
+//   - A/norm_weight read from L1/L2 cache (no LDS caching)
+//   - Inline normalization: (A[k] * inv_rms) * norm_weight[k]
+//   - Uniform loop, subgroupAdd reduction
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA    { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufNorm { float norm_weight[]; };
+layout(set = 0, binding = 2) readonly  buffer BufB    { uint  B_packed[]; };
+layout(set = 0, binding = 3) writeonly buffer BufC    { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint N;      // out_features
+    uint K;      // in_features (hidden_size)
+    float eps;   // RmsNorm epsilon
+};
+
+shared float s_rms_sg[4];  // 4 subgroup partial sums (16 bytes)
+
+void main() {
+    uint n = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint k_half = K >> 1u;
+
+    // ─── Step 1: Compute RMS (all 4 subgroups cooperate) ───
+    float sq = 0.0;
+    for (uint i = tid; i < K; i += 128u) {
+        float v = A[i];
+        sq += v * v;
+    }
+    sq = subgroupAdd(sq);
+    if (lane == 0u) s_rms_sg[sg_id] = sq;
+    barrier();
+
+    float inv_rms = inversesqrt(
+        (s_rms_sg[0] + s_rms_sg[1] + s_rms_sg[2] + s_rms_sg[3]) / float(K) + eps);
+
+    // ─── Step 2: Fused normalize + GEMV ───
+    float sum = 0.0;
+
+    if (n < N) {
+        uint base = n * k_half;
+        uint iters = k_half >> 5u;  // k_half / 32
+
+        for (uint i = 0u; i < iters; i++) {
+            uint w = (i << 5u) + lane;
+            uint packed = B_packed[base + w];
+            uint k = w << 1u;
+            float a0 = A[k]       * inv_rms * norm_weight[k];
+            float a1 = A[k + 1u]  * inv_rms * norm_weight[k + 1u];
+            sum += a0 * uintBitsToFloat((packed & 0xFFFFu) << 16u)
+                 + a1 * uintBitsToFloat(packed & 0xFFFF0000u);
+        }
+
+        // Remainder (K not multiple of 64)
+        uint w = (iters << 5u) + lane;
+        if (w < k_half) {
+            uint packed = B_packed[base + w];
+            uint k = w << 1u;
+            float a0 = A[k]       * inv_rms * norm_weight[k];
+            float a1 = A[k + 1u]  * inv_rms * norm_weight[k + 1u];
+            sum += a0 * uintBitsToFloat((packed & 0xFFFFu) << 16u)
+                 + a1 * uintBitsToFloat(packed & 0xFFFF0000u);
+        }
+    }
+
+    sum = subgroupAdd(sum);
+
+    if (lane == 0u && n < N) {
+        C[n] = sum;
+    }
+}

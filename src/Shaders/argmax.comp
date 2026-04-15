@@ -1,0 +1,90 @@
+#version 450
+
+// Two-pass parallel argmax over a float buffer.
+// Pass 1: Each workgroup reduces 1024 elements to 1 (val, idx) pair in shared memory.
+// Pass 2: Single workgroup reduces all partial results.
+//
+// Push constants: count (total elements)
+// Binding 0: input float buffer (logits)
+// Binding 1: output buffer — float[partial_count] vals + uint[partial_count] indices (interleaved as uvec2)
+//  For pass 2: single uint result at offset 0
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer readonly InputBuf { float data[]; } inp;
+layout(set = 0, binding = 1) buffer OutputBuf { uint result[]; } outp;
+
+layout(push_constant) uniform PushConstants {
+    uint count;   // number of elements to scan
+    uint pass;    // 0 = pass1 (logits → partial), 1 = pass2 (partial → result)
+};
+
+shared float s_val[256];
+shared uint  s_idx[256];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+
+    float bestVal = -1.0 / 0.0; // -inf
+    uint  bestIdx = 0;
+
+    if (pass == 0)
+    {
+        // Pass 1: Each thread scans 4 elements (stride = numThreads)
+        uint totalThreads = gl_NumWorkGroups.x * 256;
+        for (uint i = gid; i < count; i += totalThreads)
+        {
+            float v = inp.data[i];
+            if (v > bestVal)
+            {
+                bestVal = v;
+                bestIdx = i;
+            }
+        }
+    }
+    else
+    {
+        // Pass 2: Read partial results (val, idx pairs stored as float+uint)
+        if (gid < count)
+        {
+            bestVal = uintBitsToFloat(outp.result[gid * 2]);
+            bestIdx = outp.result[gid * 2 + 1];
+        }
+    }
+
+    // Shared memory reduction
+    s_val[tid] = bestVal;
+    s_idx[tid] = bestIdx;
+    barrier();
+
+    for (uint stride = 128; stride > 0; stride >>= 1)
+    {
+        if (tid < stride)
+        {
+            if (s_val[tid + stride] > s_val[tid])
+            {
+                s_val[tid] = s_val[tid + stride];
+                s_idx[tid] = s_idx[tid + stride];
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0)
+    {
+        if (pass == 0)
+        {
+            // Write partial result as (float_as_uint, index) pair
+            uint wgId = gl_WorkGroupID.x;
+            outp.result[wgId * 2] = floatBitsToUint(s_val[0]);
+            outp.result[wgId * 2 + 1] = s_idx[0];
+        }
+        else
+        {
+            // Write final argmax index
+            outp.result[0] = s_idx[0];
+        }
+    }
+}

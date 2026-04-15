@@ -1,0 +1,68 @@
+#version 450
+
+// Attention Score: Decode specialization (q_len=1)
+// scores[h][k] = Q[h][0] · K[kv_h][k] * inv_sqrt_dim
+// Q loaded into shared memory once per head, reused by all threads.
+//
+// Workgroup: 256 threads per group, workgroups = (kv_len+255)/256 × num_q_heads
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float K[]; };
+layout(set = 0, binding = 2) writeonly buffer ScoreBuf { float scores[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint q_len;          // must be 1
+    uint kv_len;
+    uint head_dim;
+    float inv_sqrt_dim;
+    uint sliding_window;
+    uint pos_offset;
+    uint max_seq_len;
+};
+
+// Max head_dim = 512 (Gemma 4 full attention heads)
+shared float s_q[512];
+
+void main() {
+    uint k_idx = gl_WorkGroupID.x * 256 + gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    // GQA mapping
+    uint kv_h = h * num_kv_heads / num_q_heads;
+
+    // Cooperatively load Q[h, 0, :] into shared memory
+    uint q_base = h * head_dim;  // q_len=1, so no q_idx stride
+    for (uint i = tid; i < head_dim; i += 256) {
+        s_q[i] = Q[q_base + i];
+    }
+    barrier();
+
+    if (k_idx >= kv_len || h >= num_q_heads) return;
+
+    // Causal mask
+    uint q_pos = pos_offset;  // q_len=1
+    if (k_idx > q_pos) {
+        scores[h * kv_len + k_idx] = -1.0e30;
+        return;
+    }
+
+    // Sliding window mask
+    if (sliding_window > 0 && q_pos >= k_idx + sliding_window) {
+        scores[h * kv_len + k_idx] = -1.0e30;
+        return;
+    }
+
+    // Dot product using shared Q
+    float sum = 0.0;
+    uint k_offset = kv_h * max_seq_len * head_dim + k_idx * head_dim;
+    for (uint d = 0; d < head_dim; d++) {
+        sum += s_q[d] * K[k_offset + d];
+    }
+
+    scores[h * kv_len + k_idx] = sum * inv_sqrt_dim;
+}

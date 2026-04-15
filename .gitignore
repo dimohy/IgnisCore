@@ -1,0 +1,23 @@
+# Build outputs
+src/bin/
+src/obj/
+
+# Models (large files)
+models/
+
+# Temporary files
+tmp/
+
+# llama.cpp build artifacts
+llama.cpp/build/
+llama.cpp/build-cuda/
+
+# IDE
+.vs/
+*.user
+*.suo
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

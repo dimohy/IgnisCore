@@ -1,0 +1,114 @@
+#version 450
+
+// Fused Attention Decode (q_len=1):
+//   Score computation + Softmax + Weighted-sum-over-V in a single dispatch.
+// One workgroup (256 threads) per query head.
+// Eliminates 2 dispatches + 2 barriers per layer vs separate score/softmax/value.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer QBuf    { float Q[]; };
+layout(set = 0, binding = 1) readonly  buffer KBuf    { float K[]; };
+layout(set = 0, binding = 2) readonly  buffer VBuf    { float V[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf  { float out_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint kv_len;
+    uint head_dim;
+    float scaling;        // attention scaling (1.0 for Gemma4, α(N) for TQ)
+    uint sliding_window;  // 0 = no sliding window
+    uint pos_offset;
+    uint max_seq_len;     // K/V cache stride per head
+};
+
+// Q vector (max head_dim = 512 for Gemma4 full-attention layers)
+shared float s_q[512];
+// Attention scores (max kv_len = 2048)
+shared float s_scores[2048];
+// Reduction workspace
+shared float s_reduce[256];
+
+void main() {
+    uint h = gl_WorkGroupID.x;   // query head index
+    uint tid = gl_LocalInvocationID.x;
+
+    // GQA mapping: multiple Q heads share one KV head
+    uint kv_h = h * num_kv_heads / num_q_heads;
+
+    // --- Phase 1: Load Q[h, :] into shared memory ---
+    uint q_base = h * head_dim;
+    for (uint i = tid; i < head_dim; i += 256) {
+        s_q[i] = Q[q_base + i];
+    }
+    barrier();
+
+    // --- Phase 2: Compute attention scores with masking ---
+    uint q_pos = pos_offset;  // decode: single query at this position
+    for (uint k = tid; k < kv_len; k += 256) {
+        // Causal mask
+        if (k > q_pos) {
+            s_scores[k] = -1.0e30;
+            continue;
+        }
+        // Sliding window mask
+        if (sliding_window > 0 && q_pos >= k + sliding_window) {
+            s_scores[k] = -1.0e30;
+            continue;
+        }
+
+        float dot = 0.0;
+        uint k_off = kv_h * max_seq_len * head_dim + k * head_dim;
+        for (uint d = 0; d < head_dim; d++) {
+            dot += s_q[d] * K[k_off + d];
+        }
+        s_scores[k] = dot * scaling;
+    }
+    barrier();
+
+    // --- Phase 3: Softmax (parallel reduction) ---
+    // 3a. Find max
+    float local_max = -1.0e30;
+    for (uint k = tid; k < kv_len; k += 256) {
+        local_max = max(local_max, s_scores[k]);
+    }
+    s_reduce[tid] = local_max;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] = max(s_reduce[tid], s_reduce[tid + s]);
+        barrier();
+    }
+    float score_max = s_reduce[0];
+
+    // 3b. exp(x - max) + sum
+    float local_sum = 0.0;
+    for (uint k = tid; k < kv_len; k += 256) {
+        float e = exp(s_scores[k] - score_max);
+        s_scores[k] = e;
+        local_sum += e;
+    }
+    s_reduce[tid] = local_sum;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] += s_reduce[tid + s];
+        barrier();
+    }
+    float inv_sum = 1.0 / s_reduce[0];
+
+    // 3c. Normalize scores
+    for (uint k = tid; k < kv_len; k += 256) {
+        s_scores[k] *= inv_sum;
+    }
+    barrier();
+
+    // --- Phase 4: Weighted sum over V ---
+    for (uint d = tid; d < head_dim; d += 256) {
+        float acc = 0.0;
+        uint v_base = kv_h * max_seq_len * head_dim + d;
+        for (uint k = 0; k < kv_len; k++) {
+            acc += s_scores[k] * V[v_base + k * head_dim];
+        }
+        out_data[h * head_dim + d] = acc;
+    }
+}

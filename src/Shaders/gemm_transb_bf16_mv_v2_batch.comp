@@ -1,0 +1,74 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BF16 Batched Matrix-Vector Multiply (2 ≤ M ≤ 16 small-M prefill)
+// C[m, n] = sum_k( A[m, k] * bf16_to_fp32(B[n, k]) )   for each m in 0..M-1
+//
+// Design: Process ALL M input rows per WG — weight B read ONCE
+//   - 32×4 = 128 threads, 4 output columns per WG
+//   - Inner loop over M rows: A from L2 cache (~120KB for M=12, K=2560)
+//   - Same dispatch grid as M=1: (ceil(N/4), 1)
+//   - Much higher occupancy than CM GEMM for small M
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_packed[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;      // batch size (2..16)
+    uint N;      // out_features
+    uint K;      // in_features
+};
+
+void main() {
+    uint n = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+    uint k_half = K >> 1u;
+
+    // Per-row accumulators in registers (max 16 rows)
+    float acc[16];
+    for (uint m = 0u; m < M && m < 16u; m++) acc[m] = 0.0;
+
+    if (n < N) {
+        uint b_base = n * k_half;
+        uint iters = k_half >> 5u;
+
+        for (uint i = 0u; i < iters; i++) {
+            uint w = (i << 5u) + lane;
+            uint packed = B_packed[b_base + w];
+            // Decode BF16 pair once — reuse for all M rows
+            float b0 = uintBitsToFloat((packed & 0xFFFFu) << 16u);
+            float b1 = uintBitsToFloat(packed & 0xFFFF0000u);
+            uint k = w << 1u;
+
+            for (uint m = 0u; m < M && m < 16u; m++) {
+                uint ak = m * K + k;
+                acc[m] += A[ak] * b0 + A[ak + 1u] * b1;
+            }
+        }
+
+        // Remainder (K not multiple of 64)
+        uint w = (iters << 5u) + lane;
+        if (w < k_half) {
+            uint packed = B_packed[b_base + w];
+            float b0 = uintBitsToFloat((packed & 0xFFFFu) << 16u);
+            float b1 = uintBitsToFloat(packed & 0xFFFF0000u);
+            uint k = w << 1u;
+            for (uint m = 0u; m < M && m < 16u; m++) {
+                uint ak = m * K + k;
+                acc[m] += A[ak] * b0 + A[ak + 1u] * b1;
+            }
+        }
+    }
+
+    // Reduce and write all M rows
+    for (uint m = 0u; m < M && m < 16u; m++) {
+        acc[m] = subgroupAdd(acc[m]);
+        if (lane == 0u && n < N) {
+            C[m * N + n] = acc[m];
+        }
+    }
+}

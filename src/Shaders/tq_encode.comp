@@ -1,0 +1,273 @@
+#version 450
+
+// Multi-mode GPU Encode: Quantize FP32 vectors using configurable rotation.
+// Supports 4 rotation modes via push constant rotMode:
+//   0 = WHT (Walsh-Hadamard Transform)
+//   1 = Planar (2D Givens rotation)
+//   2 = IsoFast (quaternion q_L * v)
+//   3 = IsoFull (quaternion q_L * v * conj(q_R))
+//
+// One workgroup (256 threads) per vector. Supports dim up to 512.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf { float input_data[]; };
+layout(set = 0, binding = 1) readonly buffer CodebookBuf { float boundaries[]; };
+layout(set = 0, binding = 2) readonly buffer CentroidBuf { float centroids[]; };
+layout(set = 0, binding = 3) buffer OutputBuf { uint output_data[]; };
+layout(set = 0, binding = 4) readonly buffer RotParamsBuf { float rot_params[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numVecs;
+    uint dim;
+    uint mseBitWidth;
+    uint numBoundaries;
+    uint qjlEnabled;
+    uint compUintPerVec;
+    uint mseUintOffset;
+    uint qjlUintOffset;
+    uint inputBaseFloat;
+    uint outputBaseUint;
+    uint rotMode;          // 0=WHT, 1=Planar, 2=IsoFast, 3=IsoFull
+};
+
+shared float s_vec[512];
+shared float s_temp[512];
+shared float s_reduce[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint vecIdx = gl_WorkGroupID.x;
+    if (vecIdx >= numVecs) return;
+
+    uint elemPerThread = (dim + 255u) / 256u;
+    uint outBase = outputBaseUint + vecIdx * compUintPerVec;
+
+    // === Step 1: Load vector and compute L2 norm ===
+    float local_sum = 0.0;
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint idx = tid + e * 256u;
+        float val = 0.0;
+        if (idx < dim) {
+            val = input_data[inputBaseFloat + vecIdx * dim + idx];
+            s_vec[idx] = val;
+        }
+        local_sum += val * val;
+    }
+    s_reduce[tid] = local_sum;
+    barrier();
+
+    // Parallel reduction for norm squared
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_reduce[tid] += s_reduce[tid + s];
+        barrier();
+    }
+    float l2Norm = sqrt(s_reduce[0]);
+    float invNorm = l2Norm > 1e-10 ? 1.0 / l2Norm : 0.0;
+
+    // === Step 2: Normalize and scale by sqrt(D) ===
+    float sqrtD = sqrt(float(dim));
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint idx = tid + e * 256u;
+        if (idx < dim) s_vec[idx] *= invNorm * sqrtD;
+    }
+    barrier();
+
+    // === Step 3: Forward rotation (mode-dependent) ===
+    if (rotMode == 0u) {
+        // WHT butterfly: log2(dim) stages, each with barrier
+        for (uint len = dim / 2u; len >= 1u; len >>= 1u) {
+            for (uint e = 0; e < elemPerThread; e++) {
+                uint idx = tid + e * 256u;
+                if (idx < dim / 2u) {
+                    uint block = idx / len;
+                    uint j = idx % len;
+                    uint i0 = block * 2u * len + j;
+                    uint i1 = i0 + len;
+                    float u = s_vec[i0];
+                    float v = s_vec[i1];
+                    s_vec[i0] = u + v;
+                    s_vec[i1] = u - v;
+                }
+            }
+            barrier();
+        }
+    } else if (rotMode == 1u) {
+        // Planar (2D Givens): rot_params = [c0, s0, c1, s1, ...]
+        uint numPairs = dim / 2u;
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint pIdx = tid + e * 256u;
+            if (pIdx < numPairs) {
+                uint base2 = pIdx * 2u;
+                float x = s_vec[base2];
+                float y = s_vec[base2 + 1u];
+                float c = rot_params[pIdx * 2u];
+                float s = rot_params[pIdx * 2u + 1u];
+                s_vec[base2]      = c * x - s * y;
+                s_vec[base2 + 1u] = s * x + c * y;
+            }
+        }
+        barrier();
+    } else if (rotMode == 2u) {
+        // IsoFast: T(v) = q_L * v, single Hamilton product per 4D block
+        // rot_params = [qL_0(w,x,y,z), qL_1(w,x,y,z), ...]
+        uint numGroups = dim / 4u;
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint gIdx = tid + e * 256u;
+            if (gIdx < numGroups) {
+                uint base4 = gIdx * 4u;
+                vec4 v = vec4(s_vec[base4], s_vec[base4 + 1u],
+                              s_vec[base4 + 2u], s_vec[base4 + 3u]);
+                uint rOff = gIdx * 4u;
+                vec4 qL = vec4(rot_params[rOff], rot_params[rOff + 1u],
+                               rot_params[rOff + 2u], rot_params[rOff + 3u]);
+                vec4 res;
+                res.x = qL.x*v.x - qL.y*v.y - qL.z*v.z - qL.w*v.w;
+                res.y = qL.x*v.y + qL.y*v.x + qL.z*v.w - qL.w*v.z;
+                res.z = qL.x*v.z - qL.y*v.w + qL.z*v.x + qL.w*v.y;
+                res.w = qL.x*v.w + qL.y*v.z - qL.z*v.y + qL.w*v.x;
+                s_vec[base4]      = res.x;
+                s_vec[base4 + 1u] = res.y;
+                s_vec[base4 + 2u] = res.z;
+                s_vec[base4 + 3u] = res.w;
+            }
+        }
+        barrier();
+    } else {
+        // IsoFull: T(v) = q_L * v * conj(q_R), sandwich product
+        // rot_params = [qL_0(4), qR_0(4), qL_1(4), qR_1(4), ...]
+        uint numGroups = dim / 4u;
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint gIdx = tid + e * 256u;
+            if (gIdx < numGroups) {
+                uint base4 = gIdx * 4u;
+                vec4 v = vec4(s_vec[base4], s_vec[base4 + 1u],
+                              s_vec[base4 + 2u], s_vec[base4 + 3u]);
+                uint rOff = gIdx * 8u;
+                vec4 qL = vec4(rot_params[rOff], rot_params[rOff + 1u],
+                               rot_params[rOff + 2u], rot_params[rOff + 3u]);
+                vec4 qRc = vec4(rot_params[rOff + 4u], -rot_params[rOff + 5u],
+                                -rot_params[rOff + 6u], -rot_params[rOff + 7u]);
+                // temp = q_L * v
+                vec4 t;
+                t.x = qL.x*v.x - qL.y*v.y - qL.z*v.z - qL.w*v.w;
+                t.y = qL.x*v.y + qL.y*v.x + qL.z*v.w - qL.w*v.z;
+                t.z = qL.x*v.z - qL.y*v.w + qL.z*v.x + qL.w*v.y;
+                t.w = qL.x*v.w + qL.y*v.z - qL.z*v.y + qL.w*v.x;
+                // result = temp * conj(q_R)
+                vec4 res;
+                res.x = t.x*qRc.x - t.y*qRc.y - t.z*qRc.z - t.w*qRc.w;
+                res.y = t.x*qRc.y + t.y*qRc.x + t.z*qRc.w - t.w*qRc.z;
+                res.z = t.x*qRc.z - t.y*qRc.w + t.z*qRc.x + t.w*qRc.y;
+                res.w = t.x*qRc.w + t.y*qRc.z - t.z*qRc.y + t.w*qRc.x;
+                s_vec[base4]      = res.x;
+                s_vec[base4 + 1u] = res.y;
+                s_vec[base4 + 2u] = res.z;
+                s_vec[base4 + 3u] = res.w;
+            }
+        }
+        barrier();
+    }
+
+    // === Step 4: Scalar quantize each coordinate ===
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint idx = tid + e * 256u;
+        if (idx < dim) {
+            float val = s_vec[idx];
+            uint cidx = 0u;
+            for (uint b = 0u; b < numBoundaries; b++) {
+                if (val > boundaries[b]) cidx = b + 1u;
+                else break;
+            }
+            // Store index temporarily in s_temp as float
+            s_temp[idx] = float(cidx);
+        }
+    }
+    barrier();
+
+    // === Step 5: Pack MSE indices into output ===
+    uint mseUints = (mseBitWidth * dim + 31u) / 32u;
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint idx = tid + e * 256u;
+        if (idx < mseUints) {
+            output_data[outBase + mseUintOffset + idx] = 0u;
+        }
+    }
+    barrier();
+
+    // Pack indices using atomicOr
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint idx = tid + e * 256u;
+        if (idx < dim) {
+            uint cidx = uint(s_temp[idx]);
+            uint bitOffset = idx * mseBitWidth;
+            uint uintIdx = bitOffset / 32u;
+            uint bitInUint = bitOffset % 32u;
+            uint mask = cidx << bitInUint;
+            atomicOr(output_data[outBase + mseUintOffset + uintIdx], mask);
+            if (bitInUint + mseBitWidth > 32u) {
+                uint overflow = cidx >> (32u - bitInUint);
+                atomicOr(output_data[outBase + mseUintOffset + uintIdx + 1u], overflow);
+            }
+        }
+    }
+
+    // Write L2 norm
+    if (tid == 0u) {
+        output_data[outBase] = floatBitsToUint(l2Norm);
+    }
+
+    if (qjlEnabled == 0u) return;
+
+    // === Step 6: Compute residual in WHT domain ===
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint idx = tid + e * 256u;
+        if (idx < dim) {
+            uint cidx = uint(s_temp[idx]);
+            // s_vec still has WHT values; compute residual = WHT_val - centroid
+            s_temp[idx] = s_vec[idx] - centroids[cidx];
+        }
+    }
+    barrier();
+
+    // === Step 7: Compute residual norm ===
+    local_sum = 0.0;
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint idx = tid + e * 256u;
+        if (idx < dim) local_sum += s_temp[idx] * s_temp[idx];
+    }
+    s_reduce[tid] = local_sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_reduce[tid] += s_reduce[tid + s];
+        barrier();
+    }
+    float residualNorm = sqrt(s_reduce[0]);
+
+    // Write residual norm
+    if (tid == 0u) {
+        output_data[outBase + 1u] = floatBitsToUint(residualNorm);
+    }
+
+    // === Step 8: Pack QJL sign bits of residual ===
+    uint qjlUints = (dim + 31u) / 32u;
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint idx = tid + e * 256u;
+        if (idx < qjlUints) {
+            output_data[outBase + qjlUintOffset + idx] = 0u;
+        }
+    }
+    barrier();
+
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint idx = tid + e * 256u;
+        if (idx < dim) {
+            // sign bit: positive -> 1, negative -> 0
+            if (s_temp[idx] >= 0.0) {
+                uint uintIdx = idx / 32u;
+                uint bitInUint = idx % 32u;
+                atomicOr(output_data[outBase + qjlUintOffset + uintIdx], 1u << bitInUint);
+            }
+        }
+    }
+}

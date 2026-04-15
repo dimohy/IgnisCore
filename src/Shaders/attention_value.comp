@@ -1,0 +1,46 @@
+#version 450
+
+// Attention Value: out[h][q][d] = sum_k(attn_weights[h][q][k] * V[kv_h][k][d])
+// GQA: kv_h = h * num_kv_heads / num_q_heads
+//
+// attn_weights: [num_q_heads, q_len, kv_len]
+// V: [num_kv_heads, kv_len, head_dim]
+// out: [num_q_heads, q_len, head_dim]
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer AttnWeights { float weights[]; };
+layout(set = 0, binding = 1) readonly buffer VBuf { float V[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint q_len;
+    uint kv_len;
+    uint head_dim;
+    uint max_seq_len;    // V cache stride per head
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = num_q_heads * q_len * head_dim;
+    if (idx >= total) return;
+
+    uint d = idx % head_dim;
+    uint tmp = idx / head_dim;
+    uint q = tmp % q_len;
+    uint h = tmp / q_len;
+
+    uint kv_h = h * num_kv_heads / num_q_heads;
+
+    float sum = 0.0;
+    uint w_offset = h * q_len * kv_len + q * kv_len;
+    uint v_offset = kv_h * max_seq_len * head_dim + d;
+
+    for (uint k = 0; k < kv_len; k++) {
+        sum += weights[w_offset + k] * V[v_offset + k * head_dim];
+    }
+
+    out_data[idx] = sum;
+}

@@ -1,0 +1,46 @@
+#version 450
+
+// Transpose between [S, H, D] (sequence-major) and [H, S, D] (head-major) layouts.
+// Used to convert Q/K/V from linear projection output [S, H*D] to attention layout [H, S, D].
+// Also used to convert attention output [H, S, D] back to [S, H*D] for output projection.
+//
+// Forward (s2h): out[h * S * D + s * D + d] = in[s * H * D + h * D + d]
+// Inverse (h2s): out[s * H * D + h * D + d] = in[h * S * D + s * D + d]
+// Controlled by 'direction' push constant: 0 = S,H,D -> H,S,D, 1 = H,S,D -> S,H,D
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer InBuf  { float in_data[];  };
+layout(set = 0, binding = 1) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_heads;   // H
+    uint seq_len;     // S
+    uint head_dim;    // D
+    uint direction;   // 0 = S,H,D -> H,S,D; 1 = H,S,D -> S,H,D
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = num_heads * seq_len * head_dim;
+    if (idx >= total) return;
+
+    uint d = idx % head_dim;
+    uint tmp = idx / head_dim;
+
+    if (direction == 0) {
+        // Input is [S, H, D], output is [H, S, D]
+        // idx in output [H, S, D]: h = tmp / seq_len, s = tmp % seq_len
+        uint s = tmp % seq_len;
+        uint h = tmp / seq_len;
+        uint src = s * num_heads * head_dim + h * head_dim + d;
+        out_data[idx] = in_data[src];
+    } else {
+        // Input is [H, S, D], output is [S, H, D]
+        // idx in output [S, H, D]: h = tmp % num_heads, s = tmp / num_heads
+        uint h = tmp % num_heads;
+        uint s = tmp / num_heads;
+        uint src = h * seq_len * head_dim + s * head_dim + d;
+        out_data[idx] = in_data[src];
+    }
+}

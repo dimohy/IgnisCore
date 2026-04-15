@@ -1,0 +1,41 @@
+#version 450
+
+// Embedding lookup with BF16 table: output[i*dim+j] = bf16_to_fp32(table[token_ids[i]*dim+j])
+// Table stored as uint[] where each uint packs 2 BF16 values.
+// BF16 dequant: uintBitsToFloat(u << 16) — matches llama.cpp Vulkan backend.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbeddingTable { uint table_packed[]; };
+layout(set = 0, binding = 1) readonly buffer TokenIds { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float out_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq_len;
+    uint dim;
+};
+
+// BF16 dequantization: extract two bf16 values from a packed uint32
+vec2 unpackBF16x2(uint packed) {
+    float lo = uintBitsToFloat((packed & 0xFFFFu) << 16u);
+    float hi = uintBitsToFloat(packed & 0xFFFF0000u);
+    return vec2(lo, hi);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = seq_len * dim;
+    if (idx >= total) return;
+
+    uint seq_idx = idx / dim;
+    uint dim_idx = idx % dim;
+    uint token_id = ids[seq_idx];
+
+    // Each uint in table_packed holds 2 BF16 values
+    uint flat_idx = token_id * dim + dim_idx;
+    uint packed = table_packed[flat_idx / 2];
+    vec2 unpacked = unpackBF16x2(packed);
+
+    // Even index -> x component (low 16 bits), odd index -> y component (high 16 bits)
+    out_data[idx] = (flat_idx % 2 == 0) ? unpacked.x : unpacked.y;
+}

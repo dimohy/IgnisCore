@@ -1,0 +1,142 @@
+using IgnisCore.TurboQuant;
+
+namespace IgnisCore;
+
+/// <summary>
+/// Command-line options for IgnisCore inference.
+/// </summary>
+public sealed class CliOptions
+{
+    public string ModelDir { get; set; } = @"models\gemma-4-e4b";
+    public string TokenizerDir { get; set; } = @"models\gemma-4-e4b";
+    public int MaxSeqLen { get; set; } = 512;
+    public int MaxTokens { get; set; } = 256;
+    public float Temperature { get; set; } = 0.7f;
+    public int TopK { get; set; } = 40;
+    public float TopP { get; set; } = 0.9f;
+    public float RepetitionPenalty { get; set; } = 1.3f;
+    public bool UseTurboQuant { get; set; } = true;
+    public int TqMseBitWidth { get; set; } = 4;
+    public KvRotationMode KvRotate { get; set; } = KvRotationMode.Planar;
+    public bool NoCoopMat { get; set; }
+    public bool Benchmark { get; set; }
+    public bool RawPrompt { get; set; }
+    public string? Prompt { get; set; }
+    public string? ImagePath { get; set; }
+    public string? GgufType { get; set; }
+    public bool MinimalBarriers { get; set; }
+
+    public static CliOptions Parse(string[] args)
+    {
+        var opts = new CliOptions();
+        bool tokenizerDirExplicit = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--model-dir" when i + 1 < args.Length:
+                    opts.ModelDir = args[++i];
+                    break;
+                case "--tokenizer-dir" when i + 1 < args.Length:
+                    opts.TokenizerDir = args[++i];
+                    tokenizerDirExplicit = true;
+                    break;
+                case "--max-seq-len" when i + 1 < args.Length:
+                    opts.MaxSeqLen = int.Parse(args[++i]);
+                    break;
+                case "--max-tokens" when i + 1 < args.Length:
+                    opts.MaxTokens = int.Parse(args[++i]);
+                    break;
+                case "--temperature" when i + 1 < args.Length:
+                    opts.Temperature = float.Parse(args[++i]);
+                    break;
+                case "--top-k" when i + 1 < args.Length:
+                    opts.TopK = int.Parse(args[++i]);
+                    break;
+                case "--top-p" when i + 1 < args.Length:
+                    opts.TopP = float.Parse(args[++i]);
+                    break;
+                case "--rep-penalty" when i + 1 < args.Length:
+                    opts.RepetitionPenalty = float.Parse(args[++i]);
+                    break;
+                case "--no-turbo-quant":
+                    opts.UseTurboQuant = false;
+                    break;
+                case "--no-coopmat":
+                    opts.NoCoopMat = true;
+                    break;
+                case "--tq-bits" when i + 1 < args.Length:
+                    opts.TqMseBitWidth = int.Parse(args[++i]);
+                    break;
+                case "--kv-rotate" when i + 1 < args.Length:
+                    opts.KvRotate = args[++i].ToLowerInvariant() switch
+                    {
+                        "wht" => KvRotationMode.Wht,
+                        "planar" => KvRotationMode.Planar,
+                        "isofast" => KvRotationMode.IsoFast,
+                        "isofull" => KvRotationMode.IsoFull,
+                        _ => throw new ArgumentException($"Unknown rotation mode: {args[i]}. Use: wht, planar, isofast, isofull"),
+                    };
+                    break;
+                case "--benchmark":
+                    opts.Benchmark = true;
+                    break;
+                case "--raw":
+                    opts.RawPrompt = true;
+                    break;
+                case "--prompt" when i + 1 < args.Length:
+                    opts.Prompt = args[++i];
+                    break;
+                case "--image" when i + 1 < args.Length:
+                    opts.ImagePath = args[++i];
+                    break;
+                case "--gguf-type" when i + 1 < args.Length:
+                    opts.GgufType = args[++i];
+                    break;
+                case "--minimal-barriers":
+                    opts.MinimalBarriers = true;
+                    break;
+                case "--help":
+                    PrintHelp();
+                    Environment.Exit(0);
+                    break;
+            }
+        }
+
+        // If tokenizer-dir was not explicitly set, default to model-dir
+        if (!tokenizerDirExplicit)
+            opts.TokenizerDir = opts.ModelDir;
+
+        return opts;
+    }
+
+    private static void PrintHelp()
+    {
+        Console.WriteLine("""
+            IgnisCore — Vulkan LLM Inference Engine
+
+            Usage: igniscore [options]
+
+            Options:
+              --model-dir <path>      Model directory (default: models/gemma-4-e4b-int8)
+              --tokenizer-dir <path>  Tokenizer directory (default: models/gemma-4-e4b)
+              --max-seq-len <int>     Maximum sequence length (default: 512)
+              --max-tokens <int>      Maximum generated tokens per turn (default: 256)
+              --temperature <float>   Sampling temperature (default: 0.7)
+              --top-k <int>           Top-K sampling (default: 40)
+              --top-p <float>         Top-P (nucleus) sampling (default: 0.9)
+              --rep-penalty <float>   Repetition penalty (default: 1.3)
+              --no-turbo-quant        Disable TurboQuant KV cache compression
+              --no-coopmat            Disable CooperativeMatrix GEMM
+              --tq-bits <int>         TurboQuant MSE bit width (default: 4)
+              --kv-rotate <mode>      Rotation mode: wht, planar, isofast (default), isofull
+              --benchmark             Run performance benchmark and exit
+              --raw                   Raw prompt mode (no chat template)
+              --prompt <text>         Single prompt mode (non-interactive)
+              --image <path>          Image file path (BMP) for vision input
+              --gguf-type <type>      GGUF variant to load: bf16, q8_0, etc. (default: first found)
+              --help                  Show this help
+            """);
+    }
+}

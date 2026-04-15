@@ -1,0 +1,40 @@
+#version 450
+
+// TurboQuant Combine: Merge MSE approximation + QJL contribution with per-vector norms.
+// output[v,i] = l2Norm[v] * (mse_approx[v,i] + residualNorm[v] * qjlScale * qjl_contrib[v,i])
+// where qjlScale = sqrt(pi/2) / dim
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer MseApprox { float mse_approx[]; };
+layout(set = 0, binding = 1) readonly buffer QjlContrib { float qjl_contrib[]; };
+layout(set = 0, binding = 2) readonly buffer Norms { float norms[]; };
+layout(set = 0, binding = 3) writeonly buffer Output { float output_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numVecs;
+    uint dim;
+    uint qjlEnabled;
+    float qjlScale;    // sqrt(pi/2) / dim, precomputed on CPU
+};
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint vecIdx = gid / dim;
+    uint coordIdx = gid % dim;
+
+    if (vecIdx >= numVecs) return;
+
+    float l2Norm = norms[vecIdx * 2];
+    float mse_val = mse_approx[vecIdx * dim + coordIdx];
+
+    float result = mse_val;
+
+    if (qjlEnabled != 0) {
+        float residualNorm = norms[vecIdx * 2 + 1];
+        float qjl_val = qjl_contrib[vecIdx * dim + coordIdx];
+        result += residualNorm * qjlScale * qjl_val;
+    }
+
+    output_data[vecIdx * dim + coordIdx] = l2Norm * result;
+}

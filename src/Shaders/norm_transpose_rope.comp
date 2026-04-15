@@ -1,0 +1,102 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused RmsNorm + Transpose [S*H, D] → [H, S, D] + optional RoPE
+// Replaces: separate RmsNorm + TransposeInPlace (2 dispatches) + RoPE = 4 dispatches
+//
+// Input layout:  in[seq * numHeads + head, d]  (after projection, [S, H*D] row-major)
+// Output layout: out[head * seqLen + seq, d]   (transposed, [H, S, D] for attention)
+//
+// Each workgroup handles one (head, position) pair.
+// ropeDim = 0 → skip RoPE (used for V normalization with ones weight).
+// Uses NeoX half-interleaved RoPE layout: pairs (d, d + ropeDim/2).
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn   { float in_data[];     };
+layout(set = 0, binding = 1) readonly  buffer BufNorm { float norm_weight[];  };
+layout(set = 0, binding = 2) writeonly buffer BufOut  { float out_data[];    };
+
+layout(push_constant) uniform PushConstants {
+    uint numHeads;
+    uint seqLen;
+    uint headDim;
+    float eps;
+    uint ropeDim;      // 0 = skip RoPE
+    float ropeTheta;
+    uint posOffset;
+};
+
+shared float s_sg_sums[8]; // cross-subgroup RMS reduction
+shared float s_vals[512];  // normalized values for RoPE pair exchange (max headDim)
+
+void main() {
+    uint wg_id = gl_WorkGroupID.x;
+    uint head = wg_id / seqLen;
+    uint seq = wg_id % seqLen;
+    uint tid = gl_LocalInvocationID.x;
+
+    // Source: input[seq * numHeads + head, d]
+    uint src_base = (seq * numHeads + head) * headDim;
+    // Dest: output[head * seqLen + seq, d]
+    uint dst_base = (head * seqLen + seq) * headDim;
+
+    // ─── Step 1: Load + sum of squares ───
+    float local_sq = 0.0;
+    for (uint d = tid; d < headDim; d += 256) {
+        float v = in_data[src_base + d];
+        s_vals[d] = v; // store raw value
+        local_sq += v * v;
+    }
+
+    // Warp reduction + cross-warp sum
+    local_sq = subgroupAdd(local_sq);
+    if (gl_SubgroupInvocationID == 0)
+        s_sg_sums[gl_SubgroupID] = local_sq;
+    barrier();
+
+    float total_sq = s_sg_sums[0] + s_sg_sums[1] + s_sg_sums[2] + s_sg_sums[3]
+                   + s_sg_sums[4] + s_sg_sums[5] + s_sg_sums[6] + s_sg_sums[7];
+    float inv_rms = 1.0 / sqrt(total_sq / float(headDim) + eps);
+
+    // ─── Step 2: Normalize into shared memory ───
+    for (uint d = tid; d < headDim; d += 256) {
+        s_vals[d] = s_vals[d] * inv_rms * norm_weight[d];
+    }
+
+    if (ropeDim > 0) {
+        barrier(); // need all normalized values for RoPE pair exchange
+
+        // ─── Step 3a: RoPE + write transposed output ───
+        uint half_rope = ropeDim / 2;
+        uint pos = posOffset + seq;
+
+        for (uint d = tid; d < headDim; d += 256) {
+            if (d < half_rope) {
+                // First half: x0 rotates with x1 at (d + half_rope)
+                float x0 = s_vals[d];
+                float x1 = s_vals[d + half_rope];
+                float freq = 1.0 / pow(ropeTheta, float(d * 2) / float(ropeDim));
+                float angle = float(pos) * freq;
+                out_data[dst_base + d] = x0 * cos(angle) - x1 * sin(angle);
+            } else if (d < ropeDim) {
+                // Second half: partner of (d - half_rope)
+                uint pair_d = d - half_rope;
+                float x0 = s_vals[pair_d];
+                float x1 = s_vals[d];
+                float freq = 1.0 / pow(ropeTheta, float(pair_d * 2) / float(ropeDim));
+                float angle = float(pos) * freq;
+                out_data[dst_base + d] = x0 * sin(angle) + x1 * cos(angle);
+            } else {
+                // Outside RoPE range: copy
+                out_data[dst_base + d] = s_vals[d];
+            }
+        }
+    } else {
+        // ─── Step 3b: No RoPE, just write transposed output ───
+        for (uint d = tid; d < headDim; d += 256) {
+            out_data[dst_base + d] = s_vals[d];
+        }
+    }
+}

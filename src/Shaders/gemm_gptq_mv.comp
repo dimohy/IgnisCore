@@ -1,0 +1,69 @@
+#version 450
+
+// GPTQ INT8 Matrix-Vector Multiply (M=1 decode specialization)
+// C[n] = sum_k( A[k] * dequant(qweight, scales, qzeros, g_idx, k, n) )
+//
+// Key optimization: A vector loaded into shared memory once, reused by all 256 threads.
+// Each thread computes one output element (column).
+// Workgroup count: (N + 255) / 256.
+// Previous shader wasted 15/16 threads for M=1 (16x16 grid with only row 0 active).
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA       { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufQWeight { int   qweight[]; };
+layout(set = 0, binding = 2) readonly  buffer BufScales  { float scales[]; };
+layout(set = 0, binding = 3) readonly  buffer BufQZeros  { int   qzeros[]; };
+layout(set = 0, binding = 4) readonly  buffer BufGIdx    { int   g_idx[]; };
+layout(set = 0, binding = 5) writeonly buffer BufC       { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;      // must be 1
+    uint N;      // out_features
+    uint K;      // in_features
+};
+
+// Shared memory: load input vector A for cooperative reuse
+// Max K = 10240 (FFN down_proj) => 40KB shared memory
+shared float s_a[10240];
+
+void main() {
+    uint col = gl_WorkGroupID.x * 256 + gl_LocalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    // Cooperatively load A[0..K-1] into shared memory
+    for (uint i = tid; i < K; i += 256) {
+        s_a[i] = A[i];
+    }
+    barrier();
+
+    if (col >= N) return;
+
+    float sum = 0.0;
+    uint N_div4 = N >> 2;
+    uint zero_col = col >> 2;
+    uint zero_sub = col & 3;
+
+    // Process 4 K-elements per packed int32
+    for (uint k = 0; k < K; k += 4) {
+        uint packed_row = k >> 2;
+        int packed_val = qweight[packed_row * N + col];
+
+        for (uint sub = 0; sub < 4 && (k + sub) < K; sub++) {
+            uint ki = k + sub;
+            int q_val = (packed_val >> (8 * sub)) & 0xFF;
+
+            int group = g_idx[ki];
+
+            int zero_packed = qzeros[uint(group) * N_div4 + zero_col];
+            int zero_val    = (zero_packed >> (8 * zero_sub)) & 0xFF;
+
+            float scale = scales[uint(group) * N + col];
+            float w = scale * float(q_val - zero_val);
+
+            sum += s_a[ki] * w;
+        }
+    }
+
+    C[col] = sum;
+}

@@ -1,0 +1,61 @@
+#version 450
+
+// GEMM: C = A * B  (M×K) × (K×N) = (M×N)
+// Tiled with shared memory, TILE_SIZE = 16
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) buffer BufferA { float A[]; };
+layout(set = 0, binding = 1) buffer BufferB { float B[]; };
+layout(set = 0, binding = 2) buffer BufferC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+};
+
+const uint TILE_SIZE = 16;
+
+shared float tileA[TILE_SIZE][TILE_SIZE];
+shared float tileB[TILE_SIZE][TILE_SIZE];
+
+void main() {
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+    uint localRow = gl_LocalInvocationID.y;
+    uint localCol = gl_LocalInvocationID.x;
+
+    float sum = 0.0;
+    uint numTiles = (K + TILE_SIZE - 1) / TILE_SIZE;
+
+    for (uint t = 0; t < numTiles; t++) {
+        // Load tile from A
+        uint aCol = t * TILE_SIZE + localCol;
+        if (row < M && aCol < K) {
+            tileA[localRow][localCol] = A[row * K + aCol];
+        } else {
+            tileA[localRow][localCol] = 0.0;
+        }
+
+        // Load tile from B
+        uint bRow = t * TILE_SIZE + localRow;
+        if (bRow < K && col < N) {
+            tileB[localRow][localCol] = B[bRow * N + col];
+        } else {
+            tileB[localRow][localCol] = 0.0;
+        }
+
+        barrier();
+
+        for (uint k = 0; k < TILE_SIZE; k++) {
+            sum += tileA[localRow][k] * tileB[k][localCol];
+        }
+
+        barrier();
+    }
+
+    if (row < M && col < N) {
+        C[row * N + col] = sum;
+    }
+}

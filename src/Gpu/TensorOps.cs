@@ -1,0 +1,1897 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
+using Silk.NET.Vulkan;
+using Buffer = Silk.NET.Vulkan.Buffer;
+
+namespace IgnisCore.Gpu;
+
+/// <summary>
+/// GPU 텐서 연산을 디스패치하는 래퍼. 각 연산마다 Compute Pipeline을 캐싱하고 재사용한다.
+/// </summary>
+public sealed unsafe class TensorOps : IDisposable
+{
+    private readonly VulkanContext _ctx;
+    private readonly BufferManager _bufferManager;
+    private readonly Dictionary<string, ComputePipeline> _pipelines = [];
+    private bool _disposed;
+
+    // Batch command recording state
+    private CommandBuffer _batchCmd;
+    private bool _batchActive;
+    private bool _batchHasDispatches;
+    private readonly List<CommandBuffer> _submittedCmds = [];
+    private bool _requireNextBarrier;
+    private Pipeline _lastBoundPipeline;
+    private int _batchDispatchCount;
+    private int _batchBarrierCount;
+
+    // Profiling: CPU record vs GPU execute
+    public double LastCpuRecordMs { get; private set; }
+    public double LastGpuExecuteMs { get; private set; }
+    public double LastCleanupMs { get; private set; }
+    public int LastDispatchCount { get; private set; }
+    public int LastBarrierCount { get; private set; }
+
+    public VulkanContext Context => _ctx;
+    public BufferManager BufferManager => _bufferManager;
+
+    public TensorOps(VulkanContext ctx, BufferManager bufferManager)
+    {
+        _ctx = ctx;
+        _bufferManager = bufferManager;
+    }
+
+    /// <summary>
+    /// GeLU (tanh 근사) — input → output (원소별)
+    /// </summary>
+    public void GeLU(Buffer input, Buffer output, uint count, ulong bufferSize)
+    {
+        var pipeline = GetOrCreatePipeline("gelu", 2);
+        DispatchUnary(pipeline, input, output, count, bufferSize);
+    }
+
+    /// <summary>
+    /// Fused GeLU + ElementwiseMul: out = gelu(gate) * up.
+    /// Eliminates one dispatch + barrier vs separate GeLU + Mul.
+    /// </summary>
+    public void GeLUMul(Buffer gate, Buffer up, Buffer output, uint count,
+        ulong gateSize, ulong upSize, ulong outSize)
+    {
+        var pipeline = GetOrCreatePipeline("gelu_mul", 3);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, gate, gateSize),
+            (1, up, upSize),
+            (2, output, outSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        DispatchCompute(pipeline, ds, &count, sizeof(uint), (count + 255) / 256, 1, 1);
+    }
+
+    /// <summary>
+    /// SiLU (Swish) — input → output (원소별)
+    /// </summary>
+    public void SiLU(Buffer input, Buffer output, uint count, ulong bufferSize)
+    {
+        var pipeline = GetOrCreatePipeline("silu", 2);
+        DispatchUnary(pipeline, input, output, count, bufferSize);
+    }
+
+    /// <summary>
+    /// Residual Add — c = a + b (원소별)
+    /// </summary>
+    public void ResidualAdd(Buffer a, Buffer b, Buffer c, uint count, ulong bufferSize)
+    {
+        var pipeline = GetOrCreatePipeline("residual_add", 3);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, a, bufferSize),
+            (1, b, bufferSize),
+            (2, c, bufferSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        DispatchCompute(pipeline, ds, &count, sizeof(uint), (count + 255) / 256, 1, 1);
+    }
+
+    /// <summary>
+    /// GEMM — C = A × B, A는 M×K, B는 K×N
+    /// </summary>
+    public void Gemm(Buffer a, Buffer b, Buffer c, uint M, uint N, uint K,
+        ulong sizeA, ulong sizeB, ulong sizeC)
+    {
+        var pipeline = GetOrCreatePipeline("gemm", 3, pushConstantSize: 12); // 3 × uint
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, a, sizeA),
+            (1, b, sizeB),
+            (2, c, sizeC),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = M; pc[1] = N; pc[2] = K;
+        fixed (uint* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 12, (N + 15) / 16, (M + 15) / 16, 1);
+        }
+    }
+
+    /// <summary>
+    /// RMSNorm — 각 행(벡터)별 RMS 정규화. rows개 벡터, 각 dim 차원.
+    /// </summary>
+    public void RmsNorm(Buffer input, Buffer weight, Buffer output, uint rows, uint dim, float eps,
+        ulong inputSize, ulong weightSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("rmsnorm", 3, pushConstantSize: 8); // uint + float = 8
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, weight, weightSize),
+            (2, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        // Push constants: dim (uint) + eps (float)
+        Span<byte> pc = stackalloc byte[8];
+        MemoryMarshal.Write(pc, dim);
+        MemoryMarshal.Write(pc[4..], eps);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 8, rows, 1, 1);
+        }
+    }
+
+    // Fused RmsNorm + ResidualAdd + Scale: output = (residual + rms_norm(input, weight)) * scale
+    public void RmsNormResidual(Buffer input, Buffer weight, Buffer residual, Buffer output,
+        uint rows, uint dim, float eps,
+        ulong inputSize, ulong weightSize, ulong residualSize, ulong outputSize,
+        float scale = 1.0f)
+    {
+        var pipeline = GetOrCreatePipeline("rmsnorm_residual", 4, pushConstantSize: 8);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, weight, weightSize),
+            (2, residual, residualSize),
+            (3, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[8];
+        MemoryMarshal.Write(pc, dim);
+        MemoryMarshal.Write(pc[4..], eps);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 8, rows, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Softmax — 각 행별 softmax. rows개 벡터, 각 dim 차원.
+    /// </summary>
+    public void Softmax(Buffer input, Buffer output, uint rows, uint dim,
+        ulong inputSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("softmax", 2, pushConstantSize: 4);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        uint dimCopy = dim;
+        DispatchCompute(pipeline, ds, &dimCopy, 4, rows, 1, 1);
+    }
+
+    /// <summary>
+    /// Transpose between [S, H, D] and [H, S, D] layouts.
+    /// direction=0: [S, H, D] -> [H, S, D] (before RoPE/attention)
+    /// direction=1: [H, S, D] -> [S, H, D] (after attention, before o_proj)
+    /// </summary>
+    public void TransposeHeads(Buffer input, Buffer output, uint numHeads, uint seqLen, uint headDim,
+        uint direction, ulong bufferSize)
+    {
+        var pipeline = GetOrCreatePipeline("transpose_heads", 2, pushConstantSize: 16);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, bufferSize),
+            (1, output, bufferSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[4];
+        pc[0] = numHeads; pc[1] = seqLen; pc[2] = headDim; pc[3] = direction;
+        fixed (uint* pPC = pc)
+        {
+            uint total = numHeads * seqLen * headDim;
+            DispatchCompute(pipeline, ds, pPC, 16, (total + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// RoPE — Q 또는 K에 Rotary Position Embedding 적용.
+    /// </summary>
+    public void RoPE(Buffer input, Buffer output, uint numHeads, uint seqLen, uint headDim,
+        uint ropeDim, float theta, uint posOffset, ulong bufferSize)
+    {
+        var pipeline = GetOrCreatePipeline("rope", 2, pushConstantSize: 24); // 5*uint + 1*float = 24
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, bufferSize),
+            (1, output, bufferSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        // Push constants: num_heads, seq_len, head_dim, rope_dim (uint), theta (float), pos_offset (uint)
+        Span<byte> pc = stackalloc byte[24];
+        MemoryMarshal.Write(pc, numHeads);
+        MemoryMarshal.Write(pc[4..], seqLen);
+        MemoryMarshal.Write(pc[8..], headDim);
+        MemoryMarshal.Write(pc[12..], ropeDim);
+        MemoryMarshal.Write(pc[16..], theta);
+        MemoryMarshal.Write(pc[20..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            uint totalPairs = numHeads * seqLen * (ropeDim / 2);
+            DispatchCompute(pipeline, ds, pPC, 24, (totalPairs + 255) / 256, 1, 1);
+        }
+    }
+
+    // Fused RMSNorm + RoPE for decode (seqLen=1): saves one dispatch + barrier
+    public void RmsNormRoPE(Buffer input, Buffer weight, Buffer output,
+        uint numHeads, uint headDim, float eps,
+        uint ropeDim, float theta, uint posOffset,
+        ulong inputSize, ulong weightSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("rmsnorm_rope", 3, pushConstantSize: 20);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, weight, weightSize),
+            (2, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[20];
+        MemoryMarshal.Write(pc, headDim);
+        MemoryMarshal.Write(pc[4..], eps);
+        MemoryMarshal.Write(pc[8..], ropeDim);
+        MemoryMarshal.Write(pc[12..], theta);
+        MemoryMarshal.Write(pc[16..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 20, numHeads, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Fused RmsNorm + Transpose [S*H, D] → [H, S, D] + optional RoPE.
+    /// Replaces separate RmsNorm + TransposeInPlace (2 dispatches) + RoPE.
+    /// Each WG handles one (head, position) pair. ropeDim=0 disables RoPE.
+    /// </summary>
+    public void NormTransposeRoPE(Buffer input, Buffer normWeight, Buffer output,
+        uint numHeads, uint seqLen, uint headDim, float eps,
+        uint ropeDim, float ropeTheta, uint posOffset,
+        ulong inputSize, ulong normSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("norm_transpose_rope", 3, pushConstantSize: 28);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, normWeight, normSize),
+            (2, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[28];
+        MemoryMarshal.Write(pc, numHeads);
+        MemoryMarshal.Write(pc[4..], seqLen);
+        MemoryMarshal.Write(pc[8..], headDim);
+        MemoryMarshal.Write(pc[12..], eps);
+        MemoryMarshal.Write(pc[16..], ropeDim);
+        MemoryMarshal.Write(pc[20..], ropeTheta);
+        MemoryMarshal.Write(pc[24..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 28, numHeads * seqLen, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Fused RmsNorm + Transpose + RoPE with freq_factors (proportional RoPE).
+    /// </summary>
+    public void NormTransposeRoPEFF(Buffer input, Buffer normWeight, Buffer output, Buffer freqFactors,
+        uint numHeads, uint seqLen, uint headDim, float eps,
+        uint ropeDim, float ropeTheta, uint posOffset,
+        ulong inputSize, ulong normSize, ulong outputSize, ulong ffSize)
+    {
+        var pipeline = GetOrCreatePipeline("norm_transpose_rope_ff", 4, pushConstantSize: 28);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, normWeight, normSize),
+            (2, output, outputSize),
+            (3, freqFactors, ffSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[28];
+        MemoryMarshal.Write(pc, numHeads);
+        MemoryMarshal.Write(pc[4..], seqLen);
+        MemoryMarshal.Write(pc[8..], headDim);
+        MemoryMarshal.Write(pc[12..], eps);
+        MemoryMarshal.Write(pc[16..], ropeDim);
+        MemoryMarshal.Write(pc[20..], ropeTheta);
+        MemoryMarshal.Write(pc[24..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 28, numHeads * seqLen, 1, 1);
+        }
+    }
+
+    // RoPE with freq_factors (proportional RoPE for GGUF models with rope_freqs.weight)
+    public void RoPEFF(Buffer input, Buffer output, Buffer freqFactors,
+        uint numHeads, uint seqLen, uint headDim,
+        uint ropeDim, float theta, uint posOffset,
+        ulong bufferSize, ulong ffSize)
+    {
+        var pipeline = GetOrCreatePipeline("rope_ff", 3, pushConstantSize: 24);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, bufferSize),
+            (1, output, bufferSize),
+            (2, freqFactors, ffSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[24];
+        MemoryMarshal.Write(pc, numHeads);
+        MemoryMarshal.Write(pc[4..], seqLen);
+        MemoryMarshal.Write(pc[8..], headDim);
+        MemoryMarshal.Write(pc[12..], ropeDim);
+        MemoryMarshal.Write(pc[16..], theta);
+        MemoryMarshal.Write(pc[20..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            uint totalPairs = numHeads * seqLen * (ropeDim / 2);
+            DispatchCompute(pipeline, ds, pPC, 24, (totalPairs + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Flash Attention for prefill: fused Score + Online Softmax + Value.
+    /// Outputs in [qLen, numQHeads, headDim] (seq-first) — no reverse transpose needed.
+    /// </summary>
+    public void FlashAttentionPrefill(Buffer q, Buffer kCache, Buffer vCache, Buffer output,
+        uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
+        float scale, uint slidingWindow, uint posOffset, uint maxSeqLen,
+        ulong qSize, ulong kCacheSize, ulong vCacheSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("flash_attn_prefill", 4, pushConstantSize: 36);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, q, qSize),
+            (1, kCache, kCacheSize),
+            (2, vCache, vCacheSize),
+            (3, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[36];
+        MemoryMarshal.Write(pc, numQHeads);
+        MemoryMarshal.Write(pc[4..], numKvHeads);
+        MemoryMarshal.Write(pc[8..], qLen);
+        MemoryMarshal.Write(pc[12..], kvLen);
+        MemoryMarshal.Write(pc[16..], headDim);
+        MemoryMarshal.Write(pc[20..], scale);
+        MemoryMarshal.Write(pc[24..], slidingWindow);
+        MemoryMarshal.Write(pc[28..], posOffset);
+        MemoryMarshal.Write(pc[32..], maxSeqLen);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 36, numQHeads * qLen, 1, 1);
+        }
+    }
+
+    // Fused RMSNorm + RoPE with freq_factors for decode (seqLen=1)
+    public void RmsNormRoPEFF(Buffer input, Buffer weight, Buffer output, Buffer freqFactors,
+        uint numHeads, uint headDim, float eps,
+        uint ropeDim, float theta, uint posOffset,
+        ulong inputSize, ulong weightSize, ulong outputSize, ulong ffSize)
+    {
+        var pipeline = GetOrCreatePipeline("rmsnorm_rope_ff", 4, pushConstantSize: 20);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, weight, weightSize),
+            (2, output, outputSize),
+            (3, freqFactors, ffSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[20];
+        MemoryMarshal.Write(pc, headDim);
+        MemoryMarshal.Write(pc[4..], eps);
+        MemoryMarshal.Write(pc[8..], ropeDim);
+        MemoryMarshal.Write(pc[12..], theta);
+        MemoryMarshal.Write(pc[16..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 20, numHeads, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Fused RmsNorm + RoPE + KV Cache Write (decode seqLen=1 only).
+    /// Eliminates separate kv_cache_copy dispatch + barrier.
+    /// Input: [numHeads * headDim], Output: cache[numHeads, maxSeqLen, headDim] at posOffset.
+    /// For V norm: set ropeDim=0 to skip RoPE.
+    /// </summary>
+    public void RmsNormRoPEKvCache(Buffer input, Buffer weight, Buffer cache,
+        uint numHeads, uint headDim, float eps,
+        uint ropeDim, float theta, uint posOffset, uint maxSeqLen,
+        ulong inputSize, ulong weightSize, ulong cacheSize)
+    {
+        var pipeline = GetOrCreatePipeline("rmsnorm_rope_kv_cache", 3, pushConstantSize: 24);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, weight, weightSize),
+            (2, cache, cacheSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[24];
+        MemoryMarshal.Write(pc, headDim);
+        MemoryMarshal.Write(pc[4..], eps);
+        MemoryMarshal.Write(pc[8..], ropeDim);
+        MemoryMarshal.Write(pc[12..], theta);
+        MemoryMarshal.Write(pc[16..], posOffset);
+        MemoryMarshal.Write(pc[20..], maxSeqLen);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 24, numHeads, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Fused RmsNorm + RoPE (with freq_factors) + KV Cache Write (decode seqLen=1 only).
+    /// </summary>
+    public void RmsNormRoPEKvCacheFF(Buffer input, Buffer weight, Buffer cache, Buffer freqFactors,
+        uint numHeads, uint headDim, float eps,
+        uint ropeDim, float theta, uint posOffset, uint maxSeqLen,
+        ulong inputSize, ulong weightSize, ulong cacheSize, ulong ffSize)
+    {
+        var pipeline = GetOrCreatePipeline("rmsnorm_rope_kv_cache_ff", 4, pushConstantSize: 24);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, weight, weightSize),
+            (2, cache, cacheSize),
+            (3, freqFactors, ffSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[24];
+        MemoryMarshal.Write(pc, headDim);
+        MemoryMarshal.Write(pc[4..], eps);
+        MemoryMarshal.Write(pc[8..], ropeDim);
+        MemoryMarshal.Write(pc[12..], theta);
+        MemoryMarshal.Write(pc[16..], posOffset);
+        MemoryMarshal.Write(pc[20..], maxSeqLen);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 24, numHeads, 1, 1);
+        }
+    }
+
+    // ─── Phase 4: 추론 파이프라인용 연산 ───
+
+    /// <summary>
+    /// Embedding Lookup — 토큰 ID 배열 → 임베딩 벡터 배열.
+    /// embeddingTable: [vocab_size, dim], tokenIds: [seq_len] (uint), output: [seq_len, dim]
+    /// </summary>
+    public void Embedding(Buffer embeddingTable, Buffer tokenIds, Buffer output,
+        uint seqLen, uint dim, ulong tableSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("embedding", 3, pushConstantSize: 8);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, embeddingTable, tableSize),
+            (1, tokenIds, seqLen * sizeof(uint)),
+            (2, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[8];
+        MemoryMarshal.Write(pc, seqLen);
+        MemoryMarshal.Write(pc[4..], dim);
+        fixed (byte* pPC = pc)
+        {
+            uint total = seqLen * dim;
+            DispatchCompute(pipeline, ds, pPC, 8, (total + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Embedding Lookup with FP16 table — token IDs → FP32 vectors.
+    /// embeddingTableFP16: [vocab_size, dim] stored as packed FP16 (uint[])
+    /// </summary>
+    public void EmbeddingFP16(Buffer embeddingTableFP16, Buffer tokenIds, Buffer output,
+        uint seqLen, uint dim, ulong tableSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("embedding_fp16", 3, pushConstantSize: 8);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, embeddingTableFP16, tableSize),
+            (1, tokenIds, seqLen * sizeof(uint)),
+            (2, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[8];
+        MemoryMarshal.Write(pc, seqLen);
+        MemoryMarshal.Write(pc[4..], dim);
+        fixed (byte* pPC = pc)
+        {
+            uint total = seqLen * dim;
+            DispatchCompute(pipeline, ds, pPC, 8, (total + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Embedding Lookup with BF16 table — token IDs → FP32 vectors.
+    /// GPU-side BF16→FP32 dequant via uintBitsToFloat(u &lt;&lt; 16).
+    /// </summary>
+    public void EmbeddingBF16(Buffer embeddingTableBF16, Buffer tokenIds, Buffer output,
+        uint seqLen, uint dim, ulong tableSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("embedding_bf16", 3, pushConstantSize: 8);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, embeddingTableBF16, tableSize),
+            (1, tokenIds, seqLen * sizeof(uint)),
+            (2, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[8];
+        MemoryMarshal.Write(pc, seqLen);
+        MemoryMarshal.Write(pc[4..], dim);
+        fixed (byte* pPC = pc)
+        {
+            uint total = seqLen * dim;
+            DispatchCompute(pipeline, ds, pPC, 8, (total + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Scale — output[i] = input[i] * scale. Gemma는 임베딩에 sqrt(hidden_size)를 곱한다.
+    /// </summary>
+    public void Scale(Buffer input, Buffer output, uint count, float scale, ulong bufferSize)
+    {
+        var pipeline = GetOrCreatePipeline("scale", 2, pushConstantSize: 8);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, bufferSize),
+            (1, output, bufferSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[8];
+        MemoryMarshal.Write(pc, count);
+        MemoryMarshal.Write(pc[4..], scale);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 8, (count + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// GPU-side ArgMax — finds the index of the maximum value in a float buffer.
+    /// Two-pass parallel reduction: (1) each WG reduces to partial max, (2) single WG reduces partials.
+    /// scratchBuf must be at least ceil(count/1024)*8 bytes.
+    /// After completion, scratchBuf[0] contains the uint argmax index.
+    /// </summary>
+    public void ArgMax(Buffer input, Buffer scratchBuf,
+        uint count, ulong inputSize, ulong scratchSize)
+    {
+        var pipeline = GetOrCreatePipeline("argmax", 2, pushConstantSize: 8);
+        uint numWG = (count + 1023) / 1024;
+
+        // Pass 1: logits → partial max (val, idx pairs)
+        {
+            var ds = pipeline.AllocateDescriptorSet();
+            ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+            [
+                (0, input, inputSize),
+                (1, scratchBuf, scratchSize),
+            ];
+            pipeline.UpdateDescriptorSet(ds, bindings);
+
+            Span<byte> pc = stackalloc byte[8];
+            MemoryMarshal.Write(pc, count);
+            MemoryMarshal.Write(pc[4..], 0u); // pass = 0
+            fixed (byte* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 8, numWG, 1, 1);
+            }
+        }
+
+        // Barrier between pass 1 and pass 2
+        InsertBarrier();
+
+        // Pass 2: partial max → single result index (written to scratchBuf[0])
+        {
+            var ds = pipeline.AllocateDescriptorSet();
+            ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+            [
+                (0, scratchBuf, scratchSize), // binding 0 not read in pass2
+                (1, scratchBuf, scratchSize),
+            ];
+            pipeline.UpdateDescriptorSet(ds, bindings);
+
+            Span<byte> pc = stackalloc byte[8];
+            MemoryMarshal.Write(pc, numWG);
+            MemoryMarshal.Write(pc[4..], 1u); // pass = 1
+            fixed (byte* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 8, 1, 1, 1);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Elementwise Multiply — c[i] = a[i] * b[i]. MLP의 gated activation에 사용.
+    /// </summary>
+    public void ElementwiseMul(Buffer a, Buffer b, Buffer c, uint count, ulong bufferSize)
+    {
+        var pipeline = GetOrCreatePipeline("mul", 3);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, a, bufferSize),
+            (1, b, bufferSize),
+            (2, c, bufferSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        DispatchCompute(pipeline, ds, &count, sizeof(uint), (count + 255) / 256, 1, 1);
+    }
+
+    /// <summary>
+    /// Attention Score — Q × K^T / sqrt(d) with causal mask and optional sliding window.
+    /// Q: [num_q_heads, q_len, head_dim], K: [num_kv_heads, kv_len, head_dim]
+    /// scores: [num_q_heads, q_len, kv_len]
+    /// </summary>
+    public void AttentionScore(Buffer q, Buffer k, Buffer scores,
+        uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
+        uint slidingWindow, uint posOffset, uint maxSeqLen,
+        ulong qSize, ulong kSize, ulong scoresSize,
+        float scaling = 1.0f)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, q, qSize),
+            (1, k, kSize),
+            (2, scores, scoresSize),
+        ];
+
+        float invSqrtDim = scaling;
+
+        Span<byte> pc = stackalloc byte[36];
+        MemoryMarshal.Write(pc, numQHeads);
+        MemoryMarshal.Write(pc[4..], numKvHeads);
+        MemoryMarshal.Write(pc[8..], qLen);
+        MemoryMarshal.Write(pc[12..], kvLen);
+        MemoryMarshal.Write(pc[16..], headDim);
+        MemoryMarshal.Write(pc[20..], invSqrtDim);
+        MemoryMarshal.Write(pc[24..], slidingWindow);
+        MemoryMarshal.Write(pc[28..], posOffset);
+        MemoryMarshal.Write(pc[32..], maxSeqLen);
+
+        if (qLen == 1)
+        {
+            // Decode specialization: 256 threads, Q in shared memory
+            var pipeline = GetOrCreatePipeline("attention_score_mv", 3, pushConstantSize: 36);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (byte* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 36,
+                    (kvLen + 255) / 256, numQHeads, 1);
+            }
+        }
+        else
+        {
+            // Prefill: 16x16 tiled
+            var pipeline = GetOrCreatePipeline("attention_score", 3, pushConstantSize: 36);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (byte* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 36,
+                    (kvLen + 15) / 16, (qLen + 15) / 16, numQHeads);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Attention Value — out[h][q][d] = sum_k(attn_weights[h][q][k] * V[kv_h][k][d]).
+    /// attn_weights: [num_q_heads, q_len, kv_len], V: [num_kv_heads, kv_len, head_dim]
+    /// out: [num_q_heads, q_len, head_dim]
+    /// </summary>
+    public void AttentionValue(Buffer attnWeights, Buffer v, Buffer output,
+        uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
+        uint maxSeqLen,
+        ulong weightsSize, ulong vSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("attention_value", 3, pushConstantSize: 24);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, attnWeights, weightsSize),
+            (1, v, vSize),
+            (2, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[24];
+        MemoryMarshal.Write(pc, numQHeads);
+        MemoryMarshal.Write(pc[4..], numKvHeads);
+        MemoryMarshal.Write(pc[8..], qLen);
+        MemoryMarshal.Write(pc[12..], kvLen);
+        MemoryMarshal.Write(pc[16..], headDim);
+        MemoryMarshal.Write(pc[20..], maxSeqLen);
+        fixed (byte* pPC = pc)
+        {
+            uint total = numQHeads * qLen * headDim;
+            DispatchCompute(pipeline, ds, pPC, 24, (total + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Softmax — 각 행별 softmax (attention 전체 head 한 번에 처리).
+    /// input/output: [totalRows, dim]
+    /// </summary>
+    public void SoftmaxBatched(Buffer input, Buffer output, uint totalRows, uint dim,
+        ulong bufferSize)
+    {
+        Softmax(input, output, totalRows, dim, bufferSize, bufferSize);
+    }
+
+    /// <summary>
+    /// Fused Attention Decode: score + softmax + weighted-V in single dispatch.
+    /// For decode path (qLen=1) only. One workgroup per query head.
+    /// Q: [num_q_heads, 1, head_dim], K/V cache: [num_kv_heads, max_seq_len, head_dim]
+    /// output: [num_q_heads, 1, head_dim]
+    /// </summary>
+    public void FusedAttentionDecode(Buffer q, Buffer kCache, Buffer vCache, Buffer output,
+        uint numQHeads, uint numKvHeads, uint kvLen, uint headDim,
+        float scaling, uint slidingWindow, uint posOffset, uint maxSeqLen,
+        ulong qSize, ulong kCacheSize, ulong vCacheSize, ulong outSize)
+    {
+        var pipeline = GetOrCreatePipeline("fused_attention_decode", 4, pushConstantSize: 32);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, q, qSize),
+            (1, kCache, kCacheSize),
+            (2, vCache, vCacheSize),
+            (3, output, outSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[32];
+        MemoryMarshal.Write(pc, numQHeads);
+        MemoryMarshal.Write(pc[4..], numKvHeads);
+        MemoryMarshal.Write(pc[8..], kvLen);
+        MemoryMarshal.Write(pc[12..], headDim);
+        MemoryMarshal.Write(pc[16..], scaling);
+        MemoryMarshal.Write(pc[20..], slidingWindow);
+        MemoryMarshal.Write(pc[24..], posOffset);
+        MemoryMarshal.Write(pc[28..], maxSeqLen);
+        fixed (byte* pPC = pc)
+        {
+            // One workgroup per query head
+            DispatchCompute(pipeline, ds, pPC, 32, numQHeads, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// KV Cache Copy — 새로 계산된 K/V 벡터를 KV 캐시의 지정 위치에 복사.
+    /// src: [num_heads, seq_len, head_dim], dst: [num_heads, max_seq_len, head_dim]
+    /// </summary>
+    public void KvCacheCopy(Buffer src, Buffer dst, uint numHeads, uint seqLen,
+        uint headDim, uint maxSeqLen, uint posOffset, ulong srcSize, ulong dstSize)
+    {
+        var pipeline = GetOrCreatePipeline("kv_cache_copy", 2, pushConstantSize: 20);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, src, srcSize),
+            (1, dst, dstSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[20];
+        MemoryMarshal.Write(pc, numHeads);
+        MemoryMarshal.Write(pc[4..], seqLen);
+        MemoryMarshal.Write(pc[8..], headDim);
+        MemoryMarshal.Write(pc[12..], maxSeqLen);
+        MemoryMarshal.Write(pc[16..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            uint total = numHeads * seqLen * headDim;
+            DispatchCompute(pipeline, ds, pPC, 20, (total + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// GEMM with transposed B: C = A × B^T.
+    /// A: [M, K], B: [N, K] (row-major), C: [M, N]
+    /// LLM의 가중치 행렬은 [out_dim, in_dim] 형태이므로 TransB가 필요.
+    /// </summary>
+    public void GemmTransB(Buffer a, Buffer b, Buffer c, uint M, uint N, uint K,
+        ulong sizeA, ulong sizeB, ulong sizeC)
+    {
+        var pipeline = GetOrCreatePipeline("gemm_transb", 3, pushConstantSize: 12);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, a, sizeA),
+            (1, b, sizeB),
+            (2, c, sizeC),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = M; pc[1] = N; pc[2] = K;
+        fixed (uint* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 12, (N + 15) / 16, (M + 15) / 16, 1);
+        }
+    }
+
+    /// <summary>
+    /// GEMM with transposed FP16 B: C = A × B_fp16^T.
+    /// A: [M, K] float32,  B: [N, K] float16 (packed uint[]),  C: [M, N] float32
+    /// Used for logits: hidden @ embed_tokens_fp16^T
+    /// </summary>
+    public void GemmTransBFP16(Buffer a, Buffer bFP16, Buffer c, uint M, uint N, uint K,
+        ulong sizeA, ulong sizeBFP16, ulong sizeC)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, a, sizeA),
+            (1, bFP16, sizeBFP16),
+            (2, c, sizeC),
+        ];
+
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = M; pc[1] = N; pc[2] = K;
+
+        if (M == 1)
+        {
+            // v2: 32×4 WG, 4 rows, no shared memory = max occupancy
+            var pipeline = GetOrCreatePipeline("gemm_transb_fp16_mv_v2", 3, pushConstantSize: 12);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 12, (N + 3) / 4, 1, 1);
+            }
+        }
+        else if (_ctx.CooperativeMatrixSupported)
+        {
+            // CooperativeMatrix GEMM: 16×128 output tile per workgroup (8 subgroups × 16×16)
+            var pipeline = GetOrCreatePipeline("gemm_transb_fp16_cm", 3, pushConstantSize: 12);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 12, (M + 15) / 16, (N + 127) / 128, 1);
+            }
+        }
+        else
+        {
+            var pipeline = GetOrCreatePipeline("gemm_transb_fp16", 3, pushConstantSize: 12);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 12, (N + 15) / 16, (M + 15) / 16, 1);
+            }
+        }
+    }
+
+    /// <summary>
+    /// GEMM with transposed BF16 B: C = A × B_bf16^T.
+    /// A: [M, K] float32,  B: [N, K] bf16 (packed uint[]),  C: [M, N] float32
+    /// GPU-side BF16→FP32 dequant via uintBitsToFloat(u &lt;&lt; 16).
+    /// </summary>
+    public void GemmTransBBF16(Buffer a, Buffer bBF16, Buffer c, uint M, uint N, uint K,
+        ulong sizeA, ulong sizeBBF16, ulong sizeC)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, a, sizeA),
+            (1, bBF16, sizeBBF16),
+            (2, c, sizeC),
+        ];
+
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = M; pc[1] = N; pc[2] = K;
+
+        if (M == 1)
+        {
+            // v2: 32×4 WG, 4 rows per workgroup, no shared memory = max occupancy
+            var pipeline = GetOrCreatePipeline("gemm_transb_bf16_mv_v2", 3, pushConstantSize: 12);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 12, (N + 3) / 4, 1, 1);
+            }
+        }
+        else if (_ctx.CooperativeMatrixSupported)
+        {
+            // Prefer native BF16 CM (no BF16→FP16 conversion in shared memory)
+            var shaderName = _ctx.NativeBf16CooperativeMatrixSupported
+                ? "gemm_transb_bf16_cm_native"
+                : "gemm_transb_bf16_cm";
+            var pipeline = GetOrCreatePipeline(shaderName, 3, pushConstantSize: 12);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 12, (M + 15) / 16, (N + 127) / 128, 1);
+            }
+        }
+        else
+        {
+            var pipeline = GetOrCreatePipeline("gemm_transb_bf16", 3, pushConstantSize: 12);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 12, (N + 15) / 16, (M + 15) / 16, 1);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fused RmsNorm + BF16 Matrix-Vector Multiply (M=1 decode only).
+    /// Eliminates separate RmsNorm dispatch + barrier between norm and projection.
+    /// Each workgroup normalizes the input vector in shared memory then does MV.
+    /// </summary>
+    public void RmsNormGemmTransBBF16MV(Buffer input, Buffer normWeight, Buffer bBF16, Buffer output,
+        uint N, uint K, float eps,
+        ulong inputSize, ulong normSize, ulong bSize, ulong outputSize)
+    {
+        // v2: 32×4 WG, 4 rows, minimal shared memory = max occupancy
+        var pipeline = GetOrCreatePipeline("gemm_transb_bf16_mv_norm_v2", 4, pushConstantSize: 12);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, normWeight, normSize),
+            (2, bBF16, bSize),
+            (3, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        // Push constants: N (uint) + K (uint) + eps (float) = 12 bytes
+        Span<byte> pc = stackalloc byte[12];
+        MemoryMarshal.Write(pc, N);
+        MemoryMarshal.Write(pc[4..], K);
+        MemoryMarshal.Write(pc[8..], eps);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 12, (N + 3) / 4, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Fused RmsNorm + Q8_0 Matrix-Vector Multiply (M=1 decode only).
+    /// Eliminates separate RmsNorm dispatch + barrier between norm and projection.
+    /// </summary>
+    public void RmsNormGemmQ8_0MV(Buffer input, Buffer normWeight, Buffer bQ8_0, Buffer output,
+        uint N, uint K, float eps,
+        ulong inputSize, ulong normSize, ulong bSize, ulong outputSize, uint quantWordOffset)
+    {
+        var pipeline = GetOrCreatePipeline("gemm_q8_0_mv_norm", 4, pushConstantSize: 16);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, normWeight, normSize),
+            (2, bQ8_0, bSize),
+            (3, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[16];
+        MemoryMarshal.Write(pc, N);
+        MemoryMarshal.Write(pc[4..], K);
+        MemoryMarshal.Write(pc[8..], eps);
+        MemoryMarshal.Write(pc[12..], quantWordOffset);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 16, (N + 3) / 4, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// GEMM with transposed Q8_0 B (split layout): C = A × B_q8_0^T.
+    /// A: [M, K] float32, B: [N, K] Q8_0 split layout, C: [M, N] float32
+    /// Split layout: [scales: FP16 packed as uint16] [quants: int8 packed as uint32]
+    /// </summary>
+    public void GemmQ8_0(Buffer a, Buffer bQ8_0, Buffer c, uint M, uint N, uint K,
+        ulong sizeA, ulong sizeBQ8_0, ulong sizeC, uint quantWordOffset)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, a, sizeA),
+            (1, bQ8_0, sizeBQ8_0),
+            (2, c, sizeC),
+        ];
+
+        Span<uint> pc = stackalloc uint[4];
+        pc[0] = M; pc[1] = N; pc[2] = K; pc[3] = quantWordOffset;
+
+        if (M == 1)
+        {
+            // Q8_0 MV split layout: 32×4 WG, 4 rows per workgroup, coalesced quant reads
+            var pipeline = GetOrCreatePipeline("gemm_q8_0_mv", 3, pushConstantSize: 16);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 16, (N + 3) / 4, 1, 1);
+            }
+        }
+        else
+        {
+            // Q8_0 tiled GEMM split layout for prefill (M>1)
+            var pipeline = GetOrCreatePipeline("gemm_q8_0", 3, pushConstantSize: 16);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 16, (N + 15) / 16, (M + 15) / 16, 1);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Q8_0 (split layout) × float activation Matrix-Vector Multiply using inline
+    /// Q8_1 quantization + hardware int8 dot product (dotPacked4x8EXT / DP4a).
+    /// No separate quantize dispatch needed. Only supports M=1 decode path.
+    /// </summary>
+    public void GemmQ8_0Dp4a(Buffer actFloat, Buffer bQ8_0, Buffer c, uint N, uint K,
+        ulong sizeActFloat, ulong sizeBQ8_0, ulong sizeC, uint quantWordOffset)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, actFloat, sizeActFloat),
+            (1, bQ8_0, sizeBQ8_0),
+            (2, c, sizeC),
+        ];
+
+        Span<uint> pc = stackalloc uint[4];
+        pc[0] = 1;  // M = 1
+        pc[1] = N;
+        pc[2] = K;
+        pc[3] = quantWordOffset;
+
+        var pipeline = GetOrCreatePipeline("gemm_q8_0_dp4a_mv", 3, pushConstantSize: 16);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 16, (N + 3) / 4, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Quantize float32 vector to Q8_1 format (int8 quants + float32 scales).
+    /// Output layout: [K/4 uint32 packed quants][K/32 float32 scales as uint32].
+    /// K must be a multiple of 32.
+    /// </summary>
+    public void QuantizeQ8_1(Buffer input, Buffer output, uint K,
+        ulong inputSize, ulong outputSize)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, output, outputSize),
+        ];
+
+        Span<uint> pc = stackalloc uint[2];
+        pc[0] = K;
+        pc[1] = K / 4;  // scaleOffset: float32 scales start after K/4 packed quants
+
+        var pipeline = GetOrCreatePipeline("quantize_q8_1", 2, pushConstantSize: 8);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            // One workgroup per block of 32 elements
+            DispatchCompute(pipeline, ds, pPC, 8, K / 32, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Fused RmsNorm + Q8_1 Quantization. Eliminates separate RmsNorm + barrier + QuantizeQ8_1.
+    /// hidden → RmsNorm(eps, weight) → Q8_1 quantization → packed output.
+    /// K must be a multiple of 32.
+    /// </summary>
+    public void RmsNormQuantizeQ8_1(Buffer hidden, Buffer normWeight, Buffer output,
+        uint K, float eps, ulong hiddenSize, ulong normSize, ulong outputSize)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, hidden, hiddenSize),
+            (1, normWeight, normSize),
+            (2, output, outputSize),
+        ];
+
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = K;
+        pc[1] = K / 4;  // scaleOffset
+        pc[2] = BitConverter.SingleToUInt32Bits(eps);
+
+        var pipeline = GetOrCreatePipeline("rmsnorm_quantize_q8_1", 3, pushConstantSize: 12);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            // Single workgroup processes entire vector (32 threads)
+            DispatchCompute(pipeline, ds, pPC, 12, 1, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Fused GeLU×Mul + Q8_1 Quantization. Eliminates separate GeLUMul + barrier + QuantizeQ8_1.
+    /// gate, up → gelu(gate) × up → Q8_1 quantization → packed output.
+    /// N must be a multiple of 32.
+    /// </summary>
+    public void GeLUMulQuantizeQ8_1(Buffer gate, Buffer up, Buffer output,
+        uint N, ulong gateSize, ulong upSize, ulong outputSize)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, gate, gateSize),
+            (1, up, upSize),
+            (2, output, outputSize),
+        ];
+
+        Span<uint> pc = stackalloc uint[2];
+        pc[0] = N;
+        pc[1] = N / 4;  // scaleOffset
+
+        var pipeline = GetOrCreatePipeline("gelumul_quantize_q8_1", 3, pushConstantSize: 8);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            // One workgroup per Q8_1 block (32 threads per WG, N/32 WGs)
+            DispatchCompute(pipeline, ds, pPC, 8, N / 32, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Q8_0 (split layout) × Q8_1 (quantized activation) Matrix-Vector Multiply
+    /// using hardware int8 dot product (dotPacked4x8EXT / DP4a).
+    /// Only supports M=1 decode path.
+    /// </summary>
+    public void GemmQ8_0Q8_1(Buffer actQ8_1, Buffer bQ8_0, Buffer c, uint N, uint K,
+        ulong actQ8_1Size, ulong sizeBQ8_0, ulong sizeC, uint quantWordOffset)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, actQ8_1, actQ8_1Size),
+            (1, bQ8_0, sizeBQ8_0),
+            (2, c, sizeC),
+        ];
+
+        Span<uint> pc = stackalloc uint[5];
+        pc[0] = 1;              // M = 1
+        pc[1] = N;
+        pc[2] = K;
+        pc[3] = quantWordOffset;
+        pc[4] = K / 4;          // actScaleOffset: float32 scales start after K/4 packed quants
+
+        var pipeline = GetOrCreatePipeline("gemm_q8_0_mv_q8_1", 3, pushConstantSize: 20);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            // 4 rows per workgroup (local_size_y = 4)
+            DispatchCompute(pipeline, ds, pPC, 20, (N + 3) / 4, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Embedding lookup with Q8_0 table (split layout on GPU).
+    /// output[i*dim+j] = dequant_q8_0(table[token_ids[i], j])
+    /// </summary>
+    public void EmbeddingQ8_0(Buffer embeddingTableQ8_0, Buffer tokenIds, Buffer output,
+        uint seqLen, uint dim, ulong tableSize, ulong outputSize, uint quantWordOffset, uint vocabSize)
+    {
+        var pipeline = GetOrCreatePipeline("embedding_q8_0", 3, pushConstantSize: 16);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, embeddingTableQ8_0, tableSize),
+            (1, tokenIds, seqLen * sizeof(uint)),
+            (2, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[4];
+        pc[0] = seqLen;
+        pc[1] = dim;
+        pc[2] = quantWordOffset;
+        pc[3] = vocabSize;
+        fixed (uint* pPC = pc)
+        {
+            uint total = seqLen * dim;
+            DispatchCompute(pipeline, ds, pPC, 16, (total + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// GPTQ INT8 Dequantization GEMM.
+    /// C[m,n] = sum_k( A[m,k] * dequant(qweight, scales, qzeros, g_idx, k, n) )
+    /// A:       [M, K]                float32
+    /// qweight: [K/4, N]             int32 (packed 4×int8)
+    /// scales:  [K/group_size, N]    float32
+    /// qzeros:  [K/group_size/4, N]  int32 (packed 4×int8)
+    /// g_idx:   [K]                  int32
+    /// C:       [M, N]               float32
+    /// </summary>
+    public void GemmGptq(Buffer a, Buffer qweight, Buffer scales, Buffer qzeros, Buffer gIdx,
+        Buffer c, uint M, uint N, uint K,
+        ulong sizeA, ulong sizeQWeight, ulong sizeScales, ulong sizeQZeros, ulong sizeGIdx,
+        ulong sizeC)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, a, sizeA),
+            (1, qweight, sizeQWeight),
+            (2, scales, sizeScales),
+            (3, qzeros, sizeQZeros),
+            (4, gIdx, sizeGIdx),
+            (5, c, sizeC),
+        ];
+
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = M; pc[1] = N; pc[2] = K;
+
+        if (M == 1)
+        {
+            // Matrix-vector specialization: 256 threads per workgroup, A in shared memory
+            var pipeline = GetOrCreatePipeline("gemm_gptq_mv", 6, pushConstantSize: 12);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 12, (N + 255) / 256, 1, 1);
+            }
+        }
+        else
+        {
+            // Tiled GEMM for prefill (M > 1)
+            var pipeline = GetOrCreatePipeline("gemm_gptq", 6, pushConstantSize: 12);
+            var ds = pipeline.AllocateDescriptorSet();
+            pipeline.UpdateDescriptorSet(ds, bindings);
+            fixed (uint* pPC = pc)
+            {
+                DispatchCompute(pipeline, ds, pPC, 12, (N + 15) / 16, (M + 15) / 16, 1);
+            }
+        }
+    }
+
+    // Optimized GPTQ MV: no g_idx buffer, tiled shared memory for higher occupancy
+    public void GemmGptqFast(Buffer a, Buffer qweight, Buffer scales, Buffer qzeros,
+        Buffer c, uint M, uint N, uint K, uint groupSize,
+        ulong sizeA, ulong sizeQWeight, ulong sizeScales, ulong sizeQZeros,
+        ulong sizeC)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, a, sizeA),
+            (1, qweight, sizeQWeight),
+            (2, scales, sizeScales),
+            (3, qzeros, sizeQZeros),
+            (4, c, sizeC),
+        ];
+
+        Span<uint> pc = stackalloc uint[4];
+        pc[0] = M; pc[1] = N; pc[2] = K; pc[3] = groupSize;
+
+        var pipeline = GetOrCreatePipeline("gemm_gptq_mv_fast", 5, pushConstantSize: 16);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 16, (N + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// [seq, n_layers, dim] 에서 layer_idx번째 슬라이스 [seq, dim]을 추출한다.
+    /// </summary>
+    public void SlicePerLayer(Buffer input, Buffer output,
+        uint seqLen, uint nLayers, uint dim, uint layerIdx,
+        ulong sizeIn, ulong sizeOut)
+    {
+        var pipeline = GetOrCreatePipeline("slice_per_layer", 2, pushConstantSize: 16);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, sizeIn),
+            (1, output, sizeOut),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[4];
+        pc[0] = seqLen; pc[1] = nLayers; pc[2] = dim; pc[3] = layerIdx;
+        fixed (uint* pPC = pc)
+        {
+            uint totalElems = seqLen * dim;
+            DispatchCompute(pipeline, ds, pPC, 16, (totalElems + 63) / 64, 1, 1);
+        }
+    }
+
+    // ─── Phase 9: Vision Encoder ───
+
+    /// <summary>
+    /// Vision 2D RoPE: apply rotary position embedding using per-patch (x,y) coordinates.
+    /// First half_dim pairs use x position, second half use y position.
+    /// </summary>
+    public void VisionRoPE2D(Buffer input, Buffer output, Buffer posIds,
+        uint numHeads, uint numPatches, uint headDim, float theta,
+        ulong bufferSize, ulong posIdSize)
+    {
+        var pipeline = GetOrCreatePipeline("vision_rope_2d", 3, pushConstantSize: 16);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, bufferSize),
+            (1, output, bufferSize),
+            (2, posIds, posIdSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[16];
+        MemoryMarshal.Write(pc, numHeads);
+        MemoryMarshal.Write(pc[4..], numPatches);
+        MemoryMarshal.Write(pc[8..], headDim);
+        MemoryMarshal.Write(pc[12..], theta);
+        fixed (byte* pPC = pc)
+        {
+            uint halfDim = headDim / 2;
+            uint totalPairs = numHeads * numPatches * halfDim;
+            DispatchCompute(pipeline, ds, pPC, 16, (totalPairs + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Vision Pooler: average-pool patches by position groups.
+    /// Groups patches into kernel×kernel blocks and computes their mean.
+    /// </summary>
+    public void VisionPooler(Buffer input, Buffer posIds, Buffer output,
+        uint numPatches, uint hiddenDim, uint kernelSize,
+        uint maxOutputTokens, uint gridWidthPooled,
+        ulong inputSize, ulong posIdSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("vision_pooler", 3, pushConstantSize: 20);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, posIds, posIdSize),
+            (2, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[20];
+        MemoryMarshal.Write(pc, numPatches);
+        MemoryMarshal.Write(pc[4..], hiddenDim);
+        MemoryMarshal.Write(pc[8..], kernelSize);
+        MemoryMarshal.Write(pc[12..], maxOutputTokens);
+        MemoryMarshal.Write(pc[16..], gridWidthPooled);
+        fixed (byte* pPC = pc)
+        {
+            uint total = maxOutputTokens * hiddenDim;
+            DispatchCompute(pipeline, ds, pPC, 20, (total + 255) / 256, 1, 1);
+        }
+    }
+
+    // ─── Phase 5: TurboQuant KV Cache Compression ───
+
+    /// <summary>
+    /// GPU-side TurboQuant encode: quantize FP32 vectors to compressed TurboQuant_prod format.
+    /// input: [numVecs, dim] float, output: [numVecs * compUintPerVec] uint
+    /// One workgroup (256 threads) per vector.
+    /// WHT-based encode: 4 bindings (no rotation/projection matrices).
+    /// </summary>
+    public void TqEncode(Buffer input, Buffer boundaries, Buffer centroids, Buffer output,
+        Buffer rotParams,
+        uint numVecs, uint dim, uint mseBitWidth, uint numBoundaries,
+        uint qjlEnabled, uint compUintPerVec,
+        uint mseUintOffset, uint qjlUintOffset,
+        uint inputBaseFloat, uint outputBaseUint,
+        ulong inputSize, ulong bndSize, ulong centSize, ulong outSize, ulong rotSize,
+        uint rotMode)
+    {
+        var pipeline = GetOrCreatePipeline("tq_encode", 5, pushConstantSize: 44);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, boundaries, bndSize),
+            (2, centroids, centSize),
+            (3, output, outSize),
+            (4, rotParams, rotSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[11];
+        pc[0] = numVecs;
+        pc[1] = dim;
+        pc[2] = mseBitWidth;
+        pc[3] = numBoundaries;
+        pc[4] = qjlEnabled;
+        pc[5] = compUintPerVec;
+        pc[6] = mseUintOffset;
+        pc[7] = qjlUintOffset;
+        pc[8] = inputBaseFloat;
+        pc[9] = outputBaseUint;
+        pc[10] = rotMode;
+        fixed (uint* pPC = pc)
+        {
+            // One workgroup of 256 threads per vector
+            DispatchCompute(pipeline, ds, pPC, 44, numVecs, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// PlanarQuant decode: unpack + centroid lookup + QJL correction + inverse Givens in a single dispatch.
+    /// compressed: [numVecs * compUintStride] uint, codebook: [numCentroids] float
+    /// output: [numVecs, dim] float (decoded FP32 vectors)
+    /// One workgroup (256 threads) per vector.
+    /// </summary>
+    public void TqDecode(Buffer compressed, Buffer codebook, Buffer output,
+        Buffer rotParams,
+        uint numVecs, uint dim, uint mseBitWidth, uint qjlEnabled,
+        uint compUintStride, uint mseUintOffset, uint qjlUintOffset,
+        uint numCentroids, uint baseUintOffset, uint outputBaseFloat,
+        ulong compSize, ulong codebookSize, ulong outputSize, ulong rotSize,
+        uint rotMode)
+    {
+        var pipeline = GetOrCreatePipeline("tq_decode", 4, pushConstantSize: 44);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, compressed, compSize),
+            (1, codebook, codebookSize),
+            (2, output, outputSize),
+            (3, rotParams, rotSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[11];
+        pc[0] = numVecs;
+        pc[1] = dim;
+        pc[2] = mseBitWidth;
+        pc[3] = qjlEnabled;
+        pc[4] = compUintStride;
+        pc[5] = mseUintOffset;
+        pc[6] = qjlUintOffset;
+        pc[7] = numCentroids;
+        pc[8] = baseUintOffset;
+        pc[9] = outputBaseFloat;
+        pc[10] = rotMode;
+        fixed (uint* pPC = pc)
+        {
+            // One workgroup of 256 threads per vector
+            DispatchCompute(pipeline, ds, pPC, 44, numVecs, 1, 1);
+        }
+    }
+
+    private ComputePipeline GetOrCreatePipeline(string name, int bindingCount, uint pushConstantSize = 4)
+    {
+        if (_pipelines.TryGetValue(name, out var existing))
+            return existing;
+
+        var spirv = LoadShader($"IgnisCore.Shaders.{name}.spv");
+
+        Span<DescriptorSetLayoutBinding> bindings = new DescriptorSetLayoutBinding[bindingCount];
+        for (int i = 0; i < bindingCount; i++)
+        {
+            bindings[i] = new DescriptorSetLayoutBinding
+            {
+                Binding = (uint)i,
+                DescriptorType = DescriptorType.StorageBuffer,
+                DescriptorCount = 1,
+                StageFlags = ShaderStageFlags.ComputeBit,
+            };
+        }
+
+        var pipeline = new ComputePipeline(_ctx, spirv, bindings, pushConstantSize);
+        _pipelines[name] = pipeline;
+        return pipeline;
+    }
+
+    private void DispatchUnary(ComputePipeline pipeline, Buffer input, Buffer output, uint count, ulong bufferSize)
+    {
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, bufferSize),
+            (1, output, bufferSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        DispatchCompute(pipeline, ds, &count, sizeof(uint), (count + 255) / 256, 1, 1);
+    }
+
+    /// <summary>
+    /// Request a barrier before the next dispatch (dependency-driven).
+    /// When MinimalBarriers is set, this is a no-op; use ForceBarrier for layer boundaries.
+    /// </summary>
+    public bool MinimalBarriers { get; set; }
+    public void InsertBarrier()
+    {
+        if (!MinimalBarriers)
+            _requireNextBarrier = true;
+    }
+    public void ForceBarrier() => _requireNextBarrier = true;
+
+    private long _batchStartTimestamp;
+
+    /// <summary>
+    /// Begin batch command recording. All subsequent compute dispatches
+    /// will be recorded into a single command buffer with memory barriers,
+    /// and submitted once when EndBatch() is called.
+    /// </summary>
+    public void BeginBatch()
+    {
+        if (_batchActive)
+            throw new InvalidOperationException("Batch already active");
+
+        _batchStartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        var allocInfo = new CommandBufferAllocateInfo
+        {
+            SType = StructureType.CommandBufferAllocateInfo,
+            Level = CommandBufferLevel.Primary,
+            CommandPool = _ctx.CommandPool,
+            CommandBufferCount = 1,
+        };
+
+        CommandBuffer cmd;
+        _ctx.Vk.AllocateCommandBuffers(_ctx.Device, &allocInfo, &cmd);
+
+        var beginInfo = new CommandBufferBeginInfo
+        {
+            SType = StructureType.CommandBufferBeginInfo,
+            Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
+        };
+        _ctx.Vk.BeginCommandBuffer(cmd, &beginInfo);
+
+        _batchCmd = cmd;
+        _batchActive = true;
+        _batchHasDispatches = false;
+        _submittedCmds.Clear();
+        _lastBoundPipeline = default;
+        _batchDispatchCount = 0;
+        _batchBarrierCount = 0;
+    }
+
+    /// <summary>
+    /// Submit the current command buffer without waiting and start a new one.
+    /// Enables CPU/GPU pipelining: GPU executes submitted CBs while CPU records the next.
+    /// Same-queue submissions are guaranteed to execute in submission order.
+    /// </summary>
+    public void SubmitAndContinueBatch()
+    {
+        if (!_batchActive)
+            throw new InvalidOperationException("No batch active");
+
+        _ctx.Vk.EndCommandBuffer(_batchCmd);
+
+        // Submit current CB (no wait — GPU starts immediately)
+        var cmd = _batchCmd;
+        var submitInfo = new SubmitInfo
+        {
+            SType = StructureType.SubmitInfo,
+            CommandBufferCount = 1,
+            PCommandBuffers = &cmd,
+        };
+        _ctx.Vk.QueueSubmit(_ctx.ComputeQueue, 1, &submitInfo, default);
+
+        // Track submitted CB for cleanup
+        _submittedCmds.Add(cmd);
+
+        // Start new command buffer
+        var allocInfo = new CommandBufferAllocateInfo
+        {
+            SType = StructureType.CommandBufferAllocateInfo,
+            Level = CommandBufferLevel.Primary,
+            CommandPool = _ctx.CommandPool,
+            CommandBufferCount = 1,
+        };
+        _ctx.Vk.AllocateCommandBuffers(_ctx.Device, &allocInfo, &cmd);
+
+        var beginInfo = new CommandBufferBeginInfo
+        {
+            SType = StructureType.CommandBufferBeginInfo,
+            Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
+        };
+        _ctx.Vk.BeginCommandBuffer(cmd, &beginInfo);
+
+        _batchCmd = cmd;
+        _requireNextBarrier = false;
+        _batchHasDispatches = false;
+        _lastBoundPipeline = default;
+    }
+
+    /// <summary>
+    /// Record a buffer-to-buffer copy within the current batch command buffer.
+    /// Must be called between BeginBatch and EndBatch.
+    /// </summary>
+    public void CopyBufferInBatch(Buffer src, Buffer dst, ulong size)
+    {
+        if (!_batchActive)
+            throw new InvalidOperationException("CopyBufferInBatch requires active batch");
+
+        // Memory barrier: wait for prior shader writes to complete
+        var barrier = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier,
+            SrcAccessMask = AccessFlags.ShaderWriteBit,
+            DstAccessMask = AccessFlags.TransferReadBit,
+        };
+        _ctx.Vk.CmdPipelineBarrier(_batchCmd,
+            PipelineStageFlags.ComputeShaderBit,
+            PipelineStageFlags.TransferBit,
+            0, 1, &barrier, 0, null, 0, null);
+
+        var copyRegion = new BufferCopy { SrcOffset = 0, DstOffset = 0, Size = size };
+        _ctx.Vk.CmdCopyBuffer(_batchCmd, src, dst, 1, &copyRegion);
+
+        // Barrier: transfer writes visible to subsequent shader reads
+        var barrier2 = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier,
+            SrcAccessMask = AccessFlags.TransferWriteBit,
+            DstAccessMask = AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit,
+        };
+        _ctx.Vk.CmdPipelineBarrier(_batchCmd,
+            PipelineStageFlags.TransferBit,
+            PipelineStageFlags.ComputeShaderBit,
+            0, 1, &barrier2, 0, null, 0, null);
+    }
+
+    /// <summary>
+    /// Copy a sub-region of one GPU buffer to another within the current batch.
+    /// Includes proper pipeline barriers for compute shader reads/writes.
+    /// </summary>
+    public void CopyBufferRegionInBatch(Buffer src, ulong srcOffset, Buffer dst, ulong dstOffset, ulong size)
+    {
+        if (!_batchActive)
+            throw new InvalidOperationException("CopyBufferRegionInBatch requires active batch");
+
+        var barrier = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier,
+            SrcAccessMask = AccessFlags.ShaderWriteBit,
+            DstAccessMask = AccessFlags.TransferReadBit,
+        };
+        _ctx.Vk.CmdPipelineBarrier(_batchCmd,
+            PipelineStageFlags.ComputeShaderBit,
+            PipelineStageFlags.TransferBit,
+            0, 1, &barrier, 0, null, 0, null);
+
+        var copyRegion = new BufferCopy { SrcOffset = srcOffset, DstOffset = dstOffset, Size = size };
+        _ctx.Vk.CmdCopyBuffer(_batchCmd, src, dst, 1, &copyRegion);
+
+        var barrier2 = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier,
+            SrcAccessMask = AccessFlags.TransferWriteBit,
+            DstAccessMask = AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit,
+        };
+        _ctx.Vk.CmdPipelineBarrier(_batchCmd,
+            PipelineStageFlags.TransferBit,
+            PipelineStageFlags.ComputeShaderBit,
+            0, 1, &barrier2, 0, null, 0, null);
+    }
+
+    /// <summary>
+    /// End batch recording, submit the command buffer, wait for completion,
+    /// and free all resources.
+    /// </summary>
+    public void EndBatch()
+    {
+        if (!_batchActive)
+            throw new InvalidOperationException("No batch active");
+
+        _requireNextBarrier = false;
+        _ctx.Vk.EndCommandBuffer(_batchCmd);
+
+        // Measure CPU recording time (everything before submit)
+        var cpuEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+        LastCpuRecordMs = (cpuEnd - _batchStartTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+        var cmd = _batchCmd;
+        var submitInfo = new SubmitInfo
+        {
+            SType = StructureType.SubmitInfo,
+            CommandBufferCount = 1,
+            PCommandBuffers = &cmd,
+        };
+
+        var gpuStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        _ctx.Vk.QueueSubmit(_ctx.ComputeQueue, 1, &submitInfo, default);
+        _ctx.Vk.QueueWaitIdle(_ctx.ComputeQueue);
+        var gpuEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        LastGpuExecuteMs = (gpuEnd - gpuStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        LastDispatchCount = _batchDispatchCount;
+        LastBarrierCount = _batchBarrierCount;
+
+        var cleanupStart = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        // Free all submitted command buffers (from SubmitAndContinueBatch) + final one
+        foreach (var submitted in _submittedCmds)
+        {
+            var sub = submitted;
+            _ctx.Vk.FreeCommandBuffers(_ctx.Device, _ctx.CommandPool, 1, &sub);
+        }
+        _submittedCmds.Clear();
+        _ctx.Vk.FreeCommandBuffers(_ctx.Device, _ctx.CommandPool, 1, &cmd);
+
+        // Reset descriptor pools for all pipelines at once
+        foreach (var pipeline in _pipelines.Values)
+            pipeline.ResetPool();
+
+        var cleanupEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+        LastCleanupMs = (cleanupEnd - cleanupStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+        _batchCmd = default;
+        _batchActive = false;
+    }
+
+    private void DispatchCompute(ComputePipeline pipeline, DescriptorSet ds,
+        void* pushConstants, uint pushConstantSize,
+        uint groupX, uint groupY, uint groupZ)
+    {
+        if (_batchActive)
+        {
+            // Batch mode: record into shared command buffer with memory barriers
+            var cmd = _batchCmd;
+
+            // Memory barrier before dispatch — only when explicitly requested
+            // and there are pending dispatches that may have written data.
+            // llama.cpp-style: barriers are dependency-driven, not per-dispatch.
+            if (_requireNextBarrier && _batchHasDispatches)
+            {
+                // Memory barrier: ensure shader writes are visible to subsequent shader reads.
+                // Proper memory barrier lets the driver optimize sync vs execution-only drain.
+                var memBarrier = new MemoryBarrier
+                {
+                    SType = StructureType.MemoryBarrier,
+                    SrcAccessMask = AccessFlags.ShaderWriteBit,
+                    DstAccessMask = AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit,
+                };
+                _ctx.Vk.CmdPipelineBarrier(cmd,
+                    PipelineStageFlags.ComputeShaderBit,
+                    PipelineStageFlags.ComputeShaderBit,
+                    0, 1, &memBarrier, 0, null, 0, null);
+                _batchBarrierCount++;
+            }
+            _requireNextBarrier = false;
+
+            // Skip redundant pipeline rebinding
+            if (_lastBoundPipeline.Handle != pipeline.Pipeline.Handle)
+            {
+                _ctx.Vk.CmdBindPipeline(cmd, PipelineBindPoint.Compute, pipeline.Pipeline);
+                _lastBoundPipeline = pipeline.Pipeline;
+            }
+            _ctx.Vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Compute, pipeline.PipelineLayout,
+                0, 1, &ds, 0, null);
+            _ctx.Vk.CmdPushConstants(cmd, pipeline.PipelineLayout,
+                ShaderStageFlags.ComputeBit, 0, pushConstantSize, pushConstants);
+            _ctx.Vk.CmdDispatch(cmd, groupX, groupY, groupZ);
+
+            _batchHasDispatches = true;
+            _batchDispatchCount++;
+            return;
+        }
+
+        // Non-batch mode: immediate submit + wait (original behavior)
+        var allocInfo = new CommandBufferAllocateInfo
+        {
+            SType = StructureType.CommandBufferAllocateInfo,
+            Level = CommandBufferLevel.Primary,
+            CommandPool = _ctx.CommandPool,
+            CommandBufferCount = 1,
+        };
+
+        CommandBuffer singleCmd;
+        _ctx.Vk.AllocateCommandBuffers(_ctx.Device, &allocInfo, &singleCmd);
+
+        var beginInfo = new CommandBufferBeginInfo
+        {
+            SType = StructureType.CommandBufferBeginInfo,
+            Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
+        };
+        _ctx.Vk.BeginCommandBuffer(singleCmd, &beginInfo);
+
+        _ctx.Vk.CmdBindPipeline(singleCmd, PipelineBindPoint.Compute, pipeline.Pipeline);
+        _ctx.Vk.CmdBindDescriptorSets(singleCmd, PipelineBindPoint.Compute, pipeline.PipelineLayout,
+            0, 1, &ds, 0, null);
+        _ctx.Vk.CmdPushConstants(singleCmd, pipeline.PipelineLayout,
+            ShaderStageFlags.ComputeBit, 0, pushConstantSize, pushConstants);
+        _ctx.Vk.CmdDispatch(singleCmd, groupX, groupY, groupZ);
+
+        _ctx.Vk.EndCommandBuffer(singleCmd);
+
+        var submitInfo = new SubmitInfo
+        {
+            SType = StructureType.SubmitInfo,
+            CommandBufferCount = 1,
+            PCommandBuffers = &singleCmd,
+        };
+        _ctx.Vk.QueueSubmit(_ctx.ComputeQueue, 1, &submitInfo, default);
+        _ctx.Vk.QueueWaitIdle(_ctx.ComputeQueue);
+
+        _ctx.Vk.FreeCommandBuffers(_ctx.Device, _ctx.CommandPool, 1, &singleCmd);
+        pipeline.FreeDescriptorSet(ds);
+    }
+
+    private static byte[] LoadShader(string resourceName)
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        using var stream = assembly.GetManifestResourceStream(resourceName)
+            ?? throw new FileNotFoundException($"셰이더 리소스를 찾을 수 없습니다: {resourceName}");
+        using var ms = new MemoryStream();
+        stream.CopyTo(ms);
+        return ms.ToArray();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        foreach (var pipeline in _pipelines.Values)
+            pipeline.Dispose();
+        _pipelines.Clear();
+    }
+}

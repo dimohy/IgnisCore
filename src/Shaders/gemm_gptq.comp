@@ -1,0 +1,63 @@
+#version 450
+
+// GPTQ INT8 Dequantization GEMM
+// C[m,n] = sum_k( A[m,k] * dequant(qweight, scales, qzeros, g_idx, k, n) )
+//
+// A:       [M, K]                (float32, input activations)
+// qweight: [K/4, N]             (int32, packed 4×int8 along K dimension)
+// scales:  [num_groups, N]      (float32, per-group scale)
+// qzeros:  [num_groups, N/4]    (int32, packed 4×int8 along N dimension)
+// g_idx:   [K]                  (int32, group assignment per input feature)
+// C:       [M, N]               (float32, output)
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA       { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufQWeight { int   qweight[]; };
+layout(set = 0, binding = 2) readonly  buffer BufScales  { float scales[]; };
+layout(set = 0, binding = 3) readonly  buffer BufQZeros  { int   qzeros[]; };
+layout(set = 0, binding = 4) readonly  buffer BufGIdx    { int   g_idx[]; };
+layout(set = 0, binding = 5) writeonly buffer BufC       { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;      // rows of A (seq_len)
+    uint N;      // cols of C (out_features)
+    uint K;      // cols of A / unpacked rows of qweight (in_features)
+};
+
+void main() {
+    uint row = gl_GlobalInvocationID.y;  // m index
+    uint col = gl_GlobalInvocationID.x;  // n index
+
+    if (row >= M || col >= N) return;
+
+    float sum = 0.0;
+    uint N_div4 = N >> 2;
+
+    // qzeros: packed along N dimension — qzeros[group, col/4], extract byte at (col%4)
+    uint zero_col = col >> 2;
+    uint zero_sub = col & 3;
+
+    // Process 4 K-elements at a time (one packed int32 from qweight)
+    for (uint k = 0; k < K; k += 4) {
+        uint packed_row = k >> 2;
+        int packed_val = qweight[packed_row * N + col];
+
+        for (uint sub = 0; sub < 4 && (k + sub) < K; sub++) {
+            uint ki = k + sub;
+            int q_val = (packed_val >> (8 * sub)) & 0xFF;
+
+            int group = g_idx[ki];
+
+            int zero_packed = qzeros[uint(group) * N_div4 + zero_col];
+            int zero_val    = (zero_packed >> (8 * zero_sub)) & 0xFF;
+
+            float scale = scales[uint(group) * N + col];
+            float w = scale * float(q_val - zero_val);
+
+            sum += A[row * K + ki] * w;
+        }
+    }
+
+    C[row * N + col] = sum;
+}

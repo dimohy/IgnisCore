@@ -1,0 +1,71 @@
+#version 450
+
+// GEMM with transposed FP16 B matrix: C = A × B^T
+// A: [M, K] float32,  B: [N, K] float16 (packed as uint[]),  C: [M, N] float32
+// C[m,n] = sum_k A[m,k] * fp16_to_fp32(B[n,k])
+// Tiled with shared memory, TILE_SIZE = 16
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer BufferA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufferB { uint B_packed[]; };
+layout(set = 0, binding = 2) writeonly buffer BufferC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+};
+
+// Read a single FP16 element from packed uint array
+float readFP16(uint row, uint col, uint stride) {
+    uint idx = row * stride + col;
+    uint packed = B_packed[idx / 2];
+    vec2 unpacked = unpackHalf2x16(packed);
+    return (idx % 2 == 0) ? unpacked.x : unpacked.y;
+}
+
+const uint TILE_SIZE = 16;
+
+shared float tileA[TILE_SIZE][TILE_SIZE];
+shared float tileB[TILE_SIZE][TILE_SIZE];
+
+void main() {
+    uint row = gl_GlobalInvocationID.y;  // m index
+    uint col = gl_GlobalInvocationID.x;  // n index
+    uint localRow = gl_LocalInvocationID.y;
+    uint localCol = gl_LocalInvocationID.x;
+
+    float sum = 0.0;
+    uint numTiles = (K + TILE_SIZE - 1) / TILE_SIZE;
+
+    for (uint t = 0; t < numTiles; t++) {
+        // Load tile from A: A[row, t*TILE + localCol]
+        uint aCol = t * TILE_SIZE + localCol;
+        if (row < M && aCol < K) {
+            tileA[localRow][localCol] = A[row * K + aCol];
+        } else {
+            tileA[localRow][localCol] = 0.0;
+        }
+
+        // Load tile from B^T: B^T[t*TILE + localRow, col] = B[col, t*TILE + localRow]
+        uint bIdx = t * TILE_SIZE + localRow;
+        if (col < N && bIdx < K) {
+            tileB[localRow][localCol] = readFP16(col, bIdx, K);
+        } else {
+            tileB[localRow][localCol] = 0.0;
+        }
+
+        barrier();
+
+        for (uint i = 0; i < TILE_SIZE; i++) {
+            sum += tileA[localRow][i] * tileB[i][localCol];
+        }
+
+        barrier();
+    }
+
+    if (row < M && col < N) {
+        C[row * N + col] = sum;
+    }
+}

@@ -1,0 +1,113 @@
+#version 450
+
+// CooperativeMatrix BF16 GEMM with native BF16 support: C[M,N] = A[M,K] × B[N,K]^T
+// Uses VK_KHR_cooperative_matrix with 16×16×16 BF16→FP32 tiles (type [10]).
+// B weights are BF16 packed as uint[] (2 BF16 per uint32), unpacked to bfloat16_t in shmem.
+// A is FP32 input, converted to BF16 in shared memory.
+// Key optimization: native BF16 cooperative matrix — no BF16→FP32→FP16 conversion path.
+// Workgroup: 256 threads = 8 subgroups of 32.
+// Output tile: BM=16 × WN=128 (8 subgroups × BN=16).
+
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+layout(local_size_x = 256) in;
+
+const uint BM = 16u;
+const uint BN = 16u;
+const uint BK = 16u;
+const uint SUBS = 8u;      // 256 / 32
+const uint WN = BN * SUBS;  // 128
+
+layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uint B_packed[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+};
+
+shared bfloat16_t s_a[BM * BK];   // A tile [16×16] BF16 = 512B
+shared bfloat16_t s_b[WN * BK];   // B tile [128×16] BF16 = 4KB
+shared float s_c[BM * WN];        // Output [16×128] FP32 = 8KB
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint sgID = gl_SubgroupID;
+    uint mBlock = gl_WorkGroupID.x * BM;
+    uint nBlock = gl_WorkGroupID.y * WN;
+    uint k_half = K >> 1u;
+    uint halfBK = BK >> 1u;
+
+    // Initialize accumulator
+    coopmat<float, gl_ScopeSubgroup, BM, BN, gl_MatrixUseAccumulator> accum =
+        coopmat<float, gl_ScopeSubgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint kBlock = 0u; kBlock < K; kBlock += BK) {
+        // === Load A tile: A[mBlock..+BM, kBlock..+BK] FP32 → BF16 ===
+        for (uint i = tid; i < BM * BK; i += 256u) {
+            uint m = i / BK;
+            uint k = i % BK;
+            uint gm = mBlock + m;
+            uint gk = kBlock + k;
+            s_a[i] = (gm < M && gk < K) ? bfloat16_t(A[gm * K + gk]) : bfloat16_t(0.0);
+        }
+
+        // === Load B tile: B[nBlock..+WN, kBlock..+BK] packed BF16 → unpack to bfloat16_t ===
+        // 32-bit reads (2 BF16 per uint), then direct bitcast to bfloat16_t pairs.
+        uint totalPairs = WN * halfBK;  // 128 × 8 = 1024 pairs
+        for (uint i = tid; i < totalPairs; i += 256u) {
+            uint n_local = i / halfBK;
+            uint pair = i % halfBK;
+            uint gn = nBlock + n_local;
+            uint gk_pair = (kBlock >> 1u) + pair;
+
+            bfloat16_t v0, v1;
+            if (gn < N && gk_pair < k_half) {
+                uint packed = B_packed[gn * k_half + gk_pair];
+                // Direct bitcast: low 16 bits → BF16, high 16 bits → BF16
+                v0 = bfloat16_t(uintBitsToFloat((packed & 0xFFFFu) << 16u));
+                v1 = bfloat16_t(uintBitsToFloat(packed & 0xFFFF0000u));
+            } else {
+                v0 = bfloat16_t(0.0);
+                v1 = bfloat16_t(0.0);
+            }
+            s_b[n_local * BK + pair * 2u] = v0;
+            s_b[n_local * BK + pair * 2u + 1u] = v1;
+        }
+        barrier();
+
+        // === Cooperative matrix multiply ===
+        coopmat<bfloat16_t, gl_ScopeSubgroup, BM, BK, gl_MatrixUseA> matA;
+        coopmat<bfloat16_t, gl_ScopeSubgroup, BK, BN, gl_MatrixUseB> matB;
+
+        // A: [BM, BK] row-major, stride = BK
+        coopMatLoad(matA, s_a, 0, BK, gl_CooperativeMatrixLayoutRowMajor);
+
+        // B^T: matB[BK, BN] loaded from B[BN, BK] row-major via column-major read
+        coopMatLoad(matB, s_b, sgID * BN * BK, BK, gl_CooperativeMatrixLayoutColumnMajor);
+
+        accum = coopMatMulAdd(matA, matB, accum);
+        barrier();
+    }
+
+    // === Store accumulator to shared memory ===
+    coopMatStore(accum, s_c, sgID * BN, WN, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    // === Write to global memory ===
+    for (uint i = tid; i < BM * WN; i += 256u) {
+        uint m = i / WN;
+        uint n = i % WN;
+        uint gm = mBlock + m;
+        uint gn = nBlock + n;
+        if (gm < M && gn < N) {
+            C[gm * N + gn] = s_c[i];
+        }
+    }
+}

@@ -1,0 +1,90 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BF16 Matrix-Vector Multiply (M=1 decode specialization)
+// C[n] = sum_k( A[k] * bf16_to_fp32(B[n, k]) )
+// B is [N, K] in BF16 (packed as uint[]), row-major.
+// BF16 dequant: uintBitsToFloat(u << 16)  — matches llama.cpp Vulkan backend.
+//
+// Optimizations:
+//   - 2D workgroup (32×8=256 threads): 32 threads per warp handle K-dimension, 8 outputs per WG
+//   - subgroupAdd for 32-thread warp reduction (no barrier needed)
+//   - uvec4 vectorized weight loads (8 BF16 values per load)
+//   - Shared memory A-vector cache for coalesced access
+
+layout(local_size_x = 32, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_packed[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;      // must be 1
+    uint N;      // out_features
+    uint K;      // in_features (up to 10240)
+};
+
+const uint WG_N = 8;      // outputs per workgroup
+const uint CHUNK = 4096;  // A-vector chunk size (16KB shared memory)
+
+shared float s_a[CHUNK];
+
+void main() {
+    uint n = gl_WorkGroupID.x * WG_N + gl_LocalInvocationID.y;
+    uint tid_k = gl_LocalInvocationID.x;   // 0..31 (K-dimension)
+    uint tid = gl_LocalInvocationID.y * 32 + gl_LocalInvocationID.x;  // linear 0..255
+    uint k_half = K >> 1;
+
+    float sum = 0.0;
+
+    // Process K in chunks to handle arbitrary K sizes
+    for (uint chunk_start = 0; chunk_start < K; chunk_start += CHUNK) {
+        uint chunk_size = min(CHUNK, K - chunk_start);
+
+        // Cooperatively load A[chunk_start..chunk_start+chunk_size-1]
+        for (uint i = tid; i < chunk_size; i += 256) {
+            s_a[i] = A[chunk_start + i];
+        }
+        barrier();
+
+        if (n < N) {
+            uint w_start = chunk_start >> 1;
+            uint w_end = (chunk_start + chunk_size) >> 1;
+            uint base = n * k_half;
+
+            // vec4 strided loop: each thread processes 4 packed uint = 8 BF16 values per iteration
+            uint w = w_start + tid_k * 4;
+            for (; w + 3 < w_end; w += 128) {
+                uint p0 = B_packed[base + w];
+                uint p1 = B_packed[base + w + 1];
+                uint p2 = B_packed[base + w + 2];
+                uint p3 = B_packed[base + w + 3];
+                uint lk = w * 2 - chunk_start;
+                sum += s_a[lk]     * uintBitsToFloat((p0 & 0xFFFFu) << 16u)
+                     + s_a[lk + 1] * uintBitsToFloat(p0 & 0xFFFF0000u)
+                     + s_a[lk + 2] * uintBitsToFloat((p1 & 0xFFFFu) << 16u)
+                     + s_a[lk + 3] * uintBitsToFloat(p1 & 0xFFFF0000u)
+                     + s_a[lk + 4] * uintBitsToFloat((p2 & 0xFFFFu) << 16u)
+                     + s_a[lk + 5] * uintBitsToFloat(p2 & 0xFFFF0000u)
+                     + s_a[lk + 6] * uintBitsToFloat((p3 & 0xFFFFu) << 16u)
+                     + s_a[lk + 7] * uintBitsToFloat(p3 & 0xFFFF0000u);
+            }
+            // Remainder: handle leftover packed pairs
+            for (; w < w_end; w += 32) {
+                uint packed = B_packed[base + w];
+                uint lk = w * 2 - chunk_start;
+                sum += s_a[lk]     * uintBitsToFloat((packed & 0xFFFFu) << 16u)
+                     + s_a[lk + 1] * uintBitsToFloat(packed & 0xFFFF0000u);
+            }
+        }
+        barrier();
+    }
+
+    // Warp-level reduction via subgroupAdd (no shared memory barrier needed)
+    sum = subgroupAdd(sum);
+
+    if (tid_k == 0 && n < N) {
+        C[n] = sum;
+    }
+}

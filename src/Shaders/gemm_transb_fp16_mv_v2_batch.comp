@@ -1,0 +1,64 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// FP16 Batched Matrix-Vector Multiply (2 ≤ M ≤ 16 small-M prefill)
+// C[m, n] = sum_k( A[k] * fp16_to_fp32(B[n, k]) )   for each m in 0..M-1
+//
+// Same strategy as BF16 batch: weight read once, loop over M input rows
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_packed[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;      // batch size (2..16)
+    uint N;      // out_features
+    uint K;      // in_features
+};
+
+void main() {
+    uint n = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+    uint k_half = K >> 1u;
+
+    float acc[16];
+    for (uint m = 0u; m < M && m < 16u; m++) acc[m] = 0.0;
+
+    if (n < N) {
+        uint b_base = n * k_half;
+        uint iters = k_half >> 5u;
+
+        for (uint i = 0u; i < iters; i++) {
+            uint w = (i << 5u) + lane;
+            uint packed = B_packed[b_base + w];
+            vec2 hp = unpackHalf2x16(packed);
+            uint k = w << 1u;
+
+            for (uint m = 0u; m < M && m < 16u; m++) {
+                uint ak = m * K + k;
+                acc[m] += A[ak] * hp.x + A[ak + 1u] * hp.y;
+            }
+        }
+
+        uint w = (iters << 5u) + lane;
+        if (w < k_half) {
+            uint packed = B_packed[b_base + w];
+            vec2 hp = unpackHalf2x16(packed);
+            uint k = w << 1u;
+            for (uint m = 0u; m < M && m < 16u; m++) {
+                uint ak = m * K + k;
+                acc[m] += A[ak] * hp.x + A[ak + 1u] * hp.y;
+            }
+        }
+    }
+
+    for (uint m = 0u; m < M && m < 16u; m++) {
+        acc[m] = subgroupAdd(acc[m]);
+        if (lane == 0u && n < N) {
+            C[m * N + n] = acc[m];
+        }
+    }
+}

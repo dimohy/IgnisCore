@@ -1,0 +1,53 @@
+#version 450
+
+// Fused RMSNorm + ResidualAdd:
+// output[i] = residual[i] + (input[i] / rms) * weight[i]
+// rms = sqrt(mean(x^2) + eps)
+// Saves one dispatch + barrier compared to separate RmsNorm + ResidualAdd.
+// Each workgroup processes one row (vector).
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer InputBuffer    { float input_data[];  };
+layout(set = 0, binding = 1) buffer WeightBuffer   { float weight[];      };
+layout(set = 0, binding = 2) buffer ResidualBuffer  { float residual[];    };
+layout(set = 0, binding = 3) buffer OutputBuffer    { float output_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint dim;       // vector dimension
+    float eps;      // epsilon (typically 1e-6)
+};
+
+shared float shared_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint base_offset = row * dim;
+
+    // Step 1: compute sum of x^2 (each thread handles stride elements)
+    float local_sum = 0.0;
+    for (uint i = tid; i < dim; i += 256) {
+        float val = input_data[base_offset + i];
+        local_sum += val * val;
+    }
+    shared_sum[tid] = local_sum;
+
+    barrier();
+
+    // Step 2: parallel reduction
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            shared_sum[tid] += shared_sum[tid + s];
+        }
+        barrier();
+    }
+
+    // Step 3: compute rms, normalize, and add residual
+    float rms = sqrt(shared_sum[0] / float(dim) + eps);
+
+    for (uint i = tid; i < dim; i += 256) {
+        uint idx = base_offset + i;
+        output_data[idx] = residual[idx] + (input_data[idx] / rms) * weight[i];
+    }
+}

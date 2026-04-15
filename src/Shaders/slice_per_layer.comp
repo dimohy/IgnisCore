@@ -1,0 +1,27 @@
+#version 450
+
+// [seq, n_layers, dim] 에서 layer_idx번째 layer의 [seq, dim] 슬라이스를 추출한다.
+// 워크그룹: (seq * dim + 63) / 64
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf  { float data_in[]; };
+layout(set = 0, binding = 1) writeonly buffer OutBuf { float data_out[]; };
+
+layout(push_constant) uniform Params {
+    uint seq_len;
+    uint n_layers;
+    uint dim;
+    uint layer_idx;
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = seq_len * dim;
+    if (idx >= total) return;
+
+    uint s = idx / dim;
+    uint d = idx % dim;
+
+    data_out[idx] = data_in[s * n_layers * dim + layer_idx * dim + d];
+}

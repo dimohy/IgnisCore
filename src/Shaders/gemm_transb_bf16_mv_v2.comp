@@ -1,0 +1,61 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BF16 Matrix-Vector Multiply v2 (M=1 decode fast path)
+// C[n] = sum_k( A[k] * bf16_to_fp32(B[n, k]) )
+//
+// v2 design: HIGH OCCUPANCY, NO SHARED MEMORY
+//   - 32×4 = 128 threads, 4 output rows per WG
+//   - A vector read from L1/L2 cache (no LDS caching)
+//   - Uniform loop: all threads process same iteration count
+//   - subgroupAdd for reduction (no barriers for GEMV)
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_packed[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;      // must be 1
+    uint N;      // out_features
+    uint K;      // in_features
+};
+
+void main() {
+    uint n = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+    uint k_half = K >> 1u;
+
+    float sum = 0.0;
+
+    if (n < N) {
+        uint base = n * k_half;
+        uint iters = k_half >> 5u;
+
+        for (uint i = 0u; i < iters; i++) {
+            uint w = (i << 5u) + lane;
+            uint packed = B_packed[base + w];
+            uint k = w << 1u;
+            float a0 = A[k];
+            float a1 = A[k + 1u];
+            sum += a0 * uintBitsToFloat((packed & 0xFFFFu) << 16u)
+                 + a1 * uintBitsToFloat(packed & 0xFFFF0000u);
+        }
+
+        uint w = (iters << 5u) + lane;
+        if (w < k_half) {
+            uint packed = B_packed[base + w];
+            uint k = w << 1u;
+            sum += A[k]     * uintBitsToFloat((packed & 0xFFFFu) << 16u)
+                 + A[k + 1u] * uintBitsToFloat(packed & 0xFFFF0000u);
+        }
+    }
+
+    sum = subgroupAdd(sum);
+
+    if (lane == 0u && n < N) {
+        C[n] = sum;
+    }
+}

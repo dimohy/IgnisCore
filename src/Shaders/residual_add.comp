@@ -1,0 +1,20 @@
+#version 450
+
+// Residual Add: output = a + b (element-wise)
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer BufferA { float a[]; };
+layout(set = 0, binding = 1) buffer BufferB { float b[]; };
+layout(set = 0, binding = 2) buffer BufferC { float c[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint count;
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= count) return;
+
+    c[idx] = a[idx] + b[idx];
+}

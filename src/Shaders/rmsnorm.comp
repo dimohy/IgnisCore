@@ -1,0 +1,49 @@
+#version 450
+
+// RMSNorm: output[i] = (input[i] / rms) * weight[i]
+// rms = sqrt(mean(x^2) + eps)
+// 각 workgroup이 하나의 행(벡터)을 처리한다.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer InputBuffer  { float input_data[];  };
+layout(set = 0, binding = 1) buffer WeightBuffer { float weight[];      };
+layout(set = 0, binding = 2) buffer OutputBuffer { float output_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint dim;       // 벡터 차원
+    float eps;      // epsilon (보통 1e-6)
+};
+
+shared float shared_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint base_offset = row * dim;
+
+    // 1단계: x^2 합산 (각 스레드가 stride로 처리)
+    float local_sum = 0.0;
+    for (uint i = tid; i < dim; i += 256) {
+        float val = input_data[base_offset + i];
+        local_sum += val * val;
+    }
+    shared_sum[tid] = local_sum;
+
+    barrier();
+
+    // 2단계: Parallel reduction
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            shared_sum[tid] += shared_sum[tid + s];
+        }
+        barrier();
+    }
+
+    // 3단계: rms 계산 및 정규화
+    float rms = sqrt(shared_sum[0] / float(dim) + eps);
+
+    for (uint i = tid; i < dim; i += 256) {
+        output_data[base_offset + i] = (input_data[base_offset + i] / rms) * weight[i];
+    }
+}

@@ -1,0 +1,81 @@
+#version 450
+
+// FP16 Matrix-Vector Multiply (M=1 decode specialization)
+// C[n] = sum_k( A[k] * fp16_to_fp32(B[n, k]) )
+// B is [N, K] in FP16 (packed as uint[]), row-major.
+//
+// Key optimization: 2D workgroup with coalesced memory access.
+// local_size_x=32 threads handle K-dimension reduction for one output (one warp).
+// local_size_y=8 means 8 outputs per workgroup.
+// Adjacent threads in x read consecutive B addresses → perfect coalescing.
+
+layout(local_size_x = 32, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_packed[]; };
+layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;      // must be 1
+    uint N;      // out_features
+    uint K;      // in_features (up to 10240)
+};
+
+const uint WG_N = 8;      // outputs per workgroup
+const uint CHUNK = 4096;  // A-vector chunk size (16KB shared memory)
+
+shared float s_a[CHUNK];
+shared float s_reduce[WG_N][32];  // 1KB reduction buffer
+
+void main() {
+    uint n = gl_WorkGroupID.x * WG_N + gl_LocalInvocationID.y;
+    uint tid_k = gl_LocalInvocationID.x;   // 0..31 (K-dimension)
+    uint tid = gl_LocalInvocationID.y * 32 + gl_LocalInvocationID.x;  // linear 0..255
+    uint k_half = K >> 1;
+
+    float sum = 0.0;
+
+    // Process K in chunks to handle arbitrary K sizes
+    for (uint chunk_start = 0; chunk_start < K; chunk_start += CHUNK) {
+        uint chunk_size = min(CHUNK, K - chunk_start);
+
+        // Cooperatively load A[chunk_start..chunk_start+chunk_size-1]
+        for (uint i = tid; i < chunk_size; i += 256) {
+            s_a[i] = A[chunk_start + i];
+        }
+        barrier();
+
+        if (n < N) {
+            uint w_start = chunk_start >> 1;
+            uint w_end = (chunk_start + chunk_size) >> 1;
+            uint base = n * k_half;
+
+            // 32 threads stride through packed FP16 pairs
+            for (uint w = w_start + tid_k; w < w_end; w += 32) {
+                uint packed = B_packed[base + w];
+                vec2 hp = unpackHalf2x16(packed);
+                uint local_k = w * 2 - chunk_start;
+                sum += s_a[local_k] * hp.x + s_a[local_k + 1] * hp.y;
+            }
+        }
+        barrier();
+    }
+
+    // Reduce 32 partial sums per output element using shared memory
+    s_reduce[gl_LocalInvocationID.y][tid_k] = sum;
+    barrier();
+
+    if (tid_k < 16) s_reduce[gl_LocalInvocationID.y][tid_k] += s_reduce[gl_LocalInvocationID.y][tid_k + 16];
+    barrier();
+    if (tid_k < 8) s_reduce[gl_LocalInvocationID.y][tid_k] += s_reduce[gl_LocalInvocationID.y][tid_k + 8];
+    barrier();
+    if (tid_k < 4) s_reduce[gl_LocalInvocationID.y][tid_k] += s_reduce[gl_LocalInvocationID.y][tid_k + 4];
+    barrier();
+    if (tid_k < 2) s_reduce[gl_LocalInvocationID.y][tid_k] += s_reduce[gl_LocalInvocationID.y][tid_k + 2];
+    barrier();
+    if (tid_k == 0) {
+        float result = s_reduce[gl_LocalInvocationID.y][0] + s_reduce[gl_LocalInvocationID.y][1];
+        if (n < N)
+            C[n] = result;
+    }
+}

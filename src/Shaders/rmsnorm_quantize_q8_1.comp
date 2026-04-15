@@ -1,0 +1,104 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused RmsNorm + Q8_1 Quantization (256-thread, single WG)
+// Replaces separate RmsNorm dispatch + barrier + QuantizeQ8_1 dispatch.
+//
+// Pipeline: hidden → RmsNorm(eps, weight) → Q8_1 quantization → packed output
+// Single dispatch eliminates 1 dispatch + 1 barrier per invocation.
+//
+// Phase 1: Compute RMS inverse (256 threads cooperatively compute sum-of-squares)
+// Phase 2: Per-block normalize + quantize (8 warps, each handles blocks with stride 8)
+//
+// Q8_1 output layout:
+//   [int8 quant values, K elements, packed 4 per uint32 → K/4 uint32]
+//   [float32 scales, K/32 blocks → K/32 uint32]
+//
+// Design: local_size_x = 256 (8 warps)
+//   - K must be multiple of 32
+//   - 8× faster than 32-thread version for K=2560 (10 vs 80 iterations / phase)
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn    { float In[]; };       // hidden state [K]
+layout(set = 0, binding = 1) readonly  buffer BufNorm  { float NormW[]; };    // norm weights [K]
+layout(set = 0, binding = 2) writeonly buffer BufOut   { uint  Out[]; };      // Q8_1 packed output
+
+layout(push_constant) uniform PushConstants {
+    uint K;             // hidden dimension (must be multiple of 32)
+    uint scaleOffset;   // uint32 offset where float32 scales start in Out
+    float eps;          // RmsNorm epsilon
+};
+
+shared float s_rms_inv;
+shared float s_warp_sums[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;   // 0..255
+    uint warp_id = tid >> 5u;            // 0..7
+    uint lane = tid & 31u;               // 0..31
+
+    // === Phase 1: Compute RMS inverse (256 threads cooperatively) ===
+    float partial_sq = 0.0;
+    for (uint i = tid; i < K; i += 256u) {
+        float x = In[i];
+        partial_sq += x * x;
+    }
+    // Warp-level reduction
+    float warp_sum = subgroupAdd(partial_sq);
+    if (lane == 0u) {
+        s_warp_sums[warp_id] = warp_sum;
+    }
+    barrier();
+
+    // Cross-warp reduction in warp 0
+    float sum_sq = 0.0;
+    if (tid < 8u) {
+        sum_sq = s_warp_sums[tid];
+    }
+    if (warp_id == 0u) {
+        sum_sq = subgroupAdd(sum_sq);
+        if (lane == 0u) {
+            s_rms_inv = inversesqrt(sum_sq / float(K) + eps);
+        }
+    }
+    barrier();
+    float rms_inv = s_rms_inv;
+
+    // === Phase 2: Per-block normalize + quantize (8 warps stride blocks) ===
+    uint num_blocks = K >> 5u;
+
+    for (uint blk = warp_id; blk < num_blocks; blk += 8u) {
+        uint idx = blk * 32u + lane;
+
+        // Normalize: RmsNorm(x) = x * rms_inv * weight
+        float norm_val = In[idx] * rms_inv * NormW[idx];
+
+        // Q8_1 block quantization
+        float block_max = subgroupMax(abs(norm_val));
+
+        float inv_scale = (block_max > 0.0) ? 127.0 / block_max : 0.0;
+        float scale = (block_max > 0.0) ? block_max / 127.0 : 0.0;
+
+        int q = clamp(int(round(norm_val * inv_scale)), -128, 127);
+        uint byte_val = uint(q) & 0xFFu;
+
+        // Pack 4 consecutive int8 into one uint32 via subgroup shuffle
+        uint pack_base = lane & ~3u;
+        uint v0 = subgroupShuffle(byte_val, pack_base);
+        uint v1 = subgroupShuffle(byte_val, pack_base + 1u);
+        uint v2 = subgroupShuffle(byte_val, pack_base + 2u);
+        uint v3 = subgroupShuffle(byte_val, pack_base + 3u);
+        uint packed = v0 | (v1 << 8u) | (v2 << 16u) | (v3 << 24u);
+
+        if ((lane & 3u) == 0u) {
+            Out[blk * 8u + (lane >> 2u)] = packed;
+        }
+
+        if (lane == 0u) {
+            Out[scaleOffset + blk] = floatBitsToUint(scale);
+        }
+    }
+}

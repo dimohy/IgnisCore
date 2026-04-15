@@ -1,0 +1,90 @@
+#version 450
+
+// Optimized GPTQ INT8 Matrix-Vector Multiply (M=1 decode, sequential g_idx)
+//
+// Assumptions: desc_act=False → g_idx[k] == k / group_size (always true for this model)
+// Optimizations vs gemm_gptq_mv:
+//   1. Eliminated g_idx buffer read (compute group = k / group_size inline)
+//   2. Group-based scale/zero preload (read once per group, not per element)
+//   3. Tiled shared memory (max 2560 floats = 10KB → 4x higher occupancy)
+//   4. Branch-free inner loop (group_size always divisible by 4)
+//   5. Precomputed scale_offset = scale * (-zero_val) to convert subtract to FMA
+//
+// Bindings: 5 (no g_idx buffer)
+// Push constants: M, N, K, group_size (16 bytes)
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA       { float A[];       };
+layout(set = 0, binding = 1) readonly  buffer BufQWeight  { int   qweight[]; };
+layout(set = 0, binding = 2) readonly  buffer BufScales   { float scales[];  };
+layout(set = 0, binding = 3) readonly  buffer BufQZeros   { int   qzeros[];  };
+layout(set = 0, binding = 4) writeonly buffer BufC        { float C[];       };
+
+layout(push_constant) uniform PushConstants {
+    uint M;           // must be 1
+    uint N;           // out_features
+    uint K;           // in_features
+    uint group_size;  // quantization group size (128)
+};
+
+// Tiled shared memory: process input vector in chunks
+// 2560 floats = 10KB → allows ~4 workgroups per SM (vs 1 with 40KB)
+const uint TILE = 2560;
+shared float s_a[TILE];
+
+void main() {
+    uint col = gl_WorkGroupID.x * 256 + gl_LocalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (col >= N) return;
+
+    float sum = 0.0;
+    uint N_div4 = N >> 2;
+    uint zero_col = col >> 2;
+    uint zero_sub = col & 3;
+    uint zero_shift = 8 * zero_sub;
+
+    // Process input vector in tiles
+    for (uint tile_start = 0; tile_start < K; tile_start += TILE) {
+        uint tile_end = min(tile_start + TILE, K);
+        uint tile_len = tile_end - tile_start;
+
+        // Cooperatively load tile of A into shared memory
+        for (uint i = tid; i < tile_len; i += 256) {
+            s_a[i] = A[tile_start + i];
+        }
+        barrier();
+
+        // Process tile: iterate by groups within this tile
+        uint k = tile_start;
+        while (k < tile_end) {
+            // Compute group from position (no g_idx lookup!)
+            uint group = k / group_size;
+            uint group_end = min((group + 1) * group_size, tile_end);
+
+            // Preload scale and zero for this group (once per 128 elements)
+            float scale = scales[group * N + col];
+            int zero_val = (qzeros[group * N_div4 + zero_col] >> int(zero_shift)) & 0xFF;
+            float neg_sz = scale * float(-zero_val); // precomputed: scale * (-zero)
+
+            // Process all elements in this group within the tile
+            // group_size is always divisible by 4, so no branch needed
+            for (; k < group_end; k += 4) {
+                uint packed_row = k >> 2;
+                int packed_val = qweight[packed_row * N + col];
+                uint local_k = k - tile_start;
+
+                // Unrolled 4x: extract int8, dequantize via FMA, accumulate
+                sum += s_a[local_k]     * fma(scale, float((packed_val)       & 0xFF), neg_sz);
+                sum += s_a[local_k + 1] * fma(scale, float((packed_val >> 8)  & 0xFF), neg_sz);
+                sum += s_a[local_k + 2] * fma(scale, float((packed_val >> 16) & 0xFF), neg_sz);
+                sum += s_a[local_k + 3] * fma(scale, float((packed_val >> 24) & 0xFF), neg_sz);
+            }
+        }
+
+        barrier(); // Sync before loading next tile
+    }
+
+    C[col] = sum;
+}

@@ -1,0 +1,34 @@
+#version 450
+
+// Embedding lookup with FP16 table: output[i*dim+j] = fp16_to_fp32(table[token_ids[i]*dim+j])
+// Table stored as uint[] where each uint packs 2 FP16 values.
+// Uses unpackHalf2x16() for conversion.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbeddingTable { uint table_packed[]; };
+layout(set = 0, binding = 1) readonly buffer TokenIds { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float out_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq_len;
+    uint dim;
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = seq_len * dim;
+    if (idx >= total) return;
+
+    uint seq_idx = idx / dim;
+    uint dim_idx = idx % dim;
+    uint token_id = ids[seq_idx];
+
+    // Each uint in table_packed holds 2 FP16 values
+    uint flat_idx = token_id * dim + dim_idx;
+    uint packed = table_packed[flat_idx / 2];
+    vec2 unpacked = unpackHalf2x16(packed);
+
+    // Even index -> x component, odd index -> y component
+    out_data[idx] = (flat_idx % 2 == 0) ? unpacked.x : unpacked.y;
+}

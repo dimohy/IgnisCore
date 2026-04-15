@@ -1,0 +1,33 @@
+#version 450
+
+// Copy K or V vectors into KV cache at specified position.
+// src: [num_heads, seq_len, head_dim]  (newly computed K or V)
+// dst: [num_heads, max_seq_len, head_dim]  (KV cache)
+// Copies seq_len vectors starting at cache position pos_offset.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { float src_data[]; };
+layout(set = 0, binding = 1) buffer Dst { float dst_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_heads;
+    uint seq_len;      // how many tokens to copy
+    uint head_dim;
+    uint max_seq_len;  // total cache length per head
+    uint pos_offset;   // where in cache to start writing
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = num_heads * seq_len * head_dim;
+    if (idx >= total) return;
+
+    uint d = idx % head_dim;
+    uint tmp = idx / head_dim;
+    uint s = tmp % seq_len;
+    uint h = tmp / seq_len;
+
+    uint dst_idx = h * max_seq_len * head_dim + (pos_offset + s) * head_dim + d;
+    dst_data[dst_idx] = src_data[idx];
+}

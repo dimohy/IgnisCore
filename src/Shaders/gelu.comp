@@ -1,0 +1,23 @@
+#version 450
+
+// GeLU (tanh approximation): gelu(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+// Gemma 4 uses gelu_pytorch_tanh
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer InputBuffer  { float input_data[];  };
+layout(set = 0, binding = 1) buffer OutputBuffer { float output_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint count;
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= count) return;
+
+    float x = input_data[idx];
+    // sqrt(2/pi) ≈ 0.7978845608
+    float inner = 0.7978845608 * (x + 0.044715 * x * x * x);
+    output_data[idx] = 0.5 * x * (1.0 + tanh(inner));
+}

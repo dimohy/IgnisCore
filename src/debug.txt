@@ -1,0 +1,37 @@
+[Vulkan] QueueFamily[0]: flags=GraphicsBit, ComputeBit, TransferBit, SparseBindingBit count=16
+[Vulkan] QueueFamily[1]: flags=TransferBit, SparseBindingBit count=2
+[Vulkan] QueueFamily[2]: flags=ComputeBit, TransferBit, SparseBindingBit count=8
+[Vulkan] QueueFamily[3]: flags=TransferBit, SparseBindingBit, VideoDecodeBitKhr count=1
+[Vulkan] QueueFamily[4]: flags=TransferBit, SparseBindingBit, VideoEncodeBitKhr count=1
+[Vulkan] QueueFamily[5]: flags=TransferBit, SparseBindingBit, OpticalFlowBitNV count=1
+[INFO] Proportional RoPE enabled (rope_freqs.weight loaded)
+[DBG] posOffset=0 seqLen=13 token[0]=2
+[DBG] L0 hidden rms=1.0943  [-0.02382,0.7107,-0.8631,-0.7783]
+[DBG] L7 hidden rms=1.5949  [0.0298,-1.478,-0.4789,6.762]
+[DBG] L14 hidden rms=1.7681  [-1.491,0.1851,-4.855,0.3582]
+[DBG] L21 hidden rms=1.5187  [0.5807,-0.04044,0.06642,-0.06059]
+[DBG] L28 hidden rms=1.9957  [1.174,-1.234,0.2718,1.483]
+[DBG] L35 hidden rms=2.6689  [0.6856,2.029,1.589,-1.222]
+[DBG] L41 hidden rms=1.5801  [0.2801,0.1272,0.1209,0.07194]
+[DBG] finalNorm rms=1.9677  [1.407,0.6691,0.3181,0.3443]
+[DBG] lastHidden rms=1.9677
+[DBG] raw logits: [2094]=14.438 [818]=13.914 [185]=11.831 [236777]=15.371 [246343]=7.0175 [0]=-14.293 [1]=7.4707 [2]=2.3431 
+[DBG] raw top5: [236777]=15.371, [2094]=14.438, [3689]=13.978, [818]=13.914, [236880]=13.62
+[DBG] step0 top5: [236777]=14.154, [2094]=13.417, [3689]=13.047, [818]=12.996, [236880]=12.755 ??selected=236777
+[DBG] posOffset=13 seqLen=1 token[0]=236777
+[DBG] L0 hidden rms=1.0291  [0.451,0.2454,-0.229,-0.08987]
+[DBG] L7 hidden rms=1.5249  [-0.001629,0.02765,-0.2453,7.551]
+[DBG] L14 hidden rms=1.6219  [2.326,0.2846,1.552,0.2154]
+[DBG] L21 hidden rms=1.4997  [0.7238,-0.05654,0.2812,2.598]
+[DBG] L28 hidden rms=1.8914  [0.3521,0.8027,-1.837,-0.9792]
+[DBG] L35 hidden rms=2.4039  [-0.5663,-0.8353,0.0597,-1]
+[DBG] L41 hidden rms=1.4888  [0.9466,0.29,3.162,0.7765]
+[DBG] finalNorm rms=5.2818  [5.047,1.619,8.827,3.944]
+[DBG] lastHidden rms=5.2818
+[DBG] raw logits: [2094]=-6.8345 [818]=-0.41115 [185]=-3.0033 [236777]=-11.752 [246343]=8.0623 [0]=-45.988 [1]=-6.1507 [2]=-13.72 
+[DBG] raw top5: [236769]=12.065, [190522]=10.608, [183222]=9.3435, [236837]=9.3007, [6929]=8.943
+[DBG] step1 top5: [236769]=11.454, [190522]=10.187, [183222]=9.0526, [236837]=9.0138, [6929]=8.6872 ??selected=236769
+[DBG] step2 top5: [107]=14.818, [477]=11.674, [506]=11.076, [464]=10.964, [247543]=10.361 ??selected=107
+[DBG] step3 top5: [236785]=15.173, [236795]=12.986, [236769]=12.824, [236782]=11.546, [240262]=11.128 ??selected=236785
+[DBG] step4 top5: [107]=11.286, [241179]=9.7833, [246343]=9.3304, [243040]=8.8639, [8686]=7.9896 ??selected=107
+[DBG] step5 top5: [75536]=9.9605, [16967]=9.2855, [236769]=9.0281, [53708]=8.8885, [8407]=8.6818 ??selected=75536

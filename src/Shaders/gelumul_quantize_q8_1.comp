@@ -1,0 +1,73 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused GeLU×Mul + Q8_1 Quantization (multi-workgroup)
+// Replaces separate GeLUMul dispatch + barrier + QuantizeQ8_1 dispatch.
+//
+// Pipeline: gate, up → gelu(gate) × up → Q8_1 quantization → packed output
+// Single dispatch eliminates 1 dispatch + 1 barrier per invocation.
+//
+// GeLU approximation (same as gelumul.comp):
+//   gelu(x) = 0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715 * x³)))
+//
+// Q8_1 output layout:
+//   [int8 quant values, N elements, packed 4 per uint32 → N/4 uint32]
+//   [float32 scales, N/32 blocks → N/32 uint32]
+//
+// Design: local_size_x = 32 (1 warp), one workgroup per Q8_1 block
+//   - N must be multiple of 32
+//   - Dispatch: (N/32, 1, 1) workgroups — each handles one block of 32 elements
+
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufGate { float Gate[]; };  // gate input [N]
+layout(set = 0, binding = 1) readonly  buffer BufUp   { float Up[]; };    // up input [N]
+layout(set = 0, binding = 2) writeonly buffer BufOut  { uint  Out[]; };   // Q8_1 output
+
+layout(push_constant) uniform PushConstants {
+    uint N;             // vector dimension (must be multiple of 32)
+    uint scaleOffset;   // uint32 offset where float32 scales start in Out
+};
+
+void main() {
+    uint blk = gl_WorkGroupID.x;         // block index (one WG per block)
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+    uint idx = blk * 32u + lane;
+
+    // GeLU×Mul: gelu(gate) * up
+    float g = Gate[idx];
+    float u = Up[idx];
+
+    // GeLU approximation
+    float x3 = g * g * g;
+    float inner = 0.7978845608 * (g + 0.044715 * x3);  // sqrt(2/pi) * (x + 0.044715 * x^3)
+    float gelu_val = 0.5 * g * (1.0 + tanh(inner));
+    float val = gelu_val * u;
+
+    // Q8_1 block quantization
+    float block_max = subgroupMax(abs(val));
+
+    float inv_scale = (block_max > 0.0) ? 127.0 / block_max : 0.0;
+    float scale = (block_max > 0.0) ? block_max / 127.0 : 0.0;
+
+    int q = clamp(int(round(val * inv_scale)), -128, 127);
+    uint byte_val = uint(q) & 0xFFu;
+
+    // Pack 4 consecutive int8 into one uint32
+    uint pack_base = lane & ~3u;
+    uint v0 = subgroupShuffle(byte_val, pack_base);
+    uint v1 = subgroupShuffle(byte_val, pack_base + 1u);
+    uint v2 = subgroupShuffle(byte_val, pack_base + 2u);
+    uint v3 = subgroupShuffle(byte_val, pack_base + 3u);
+    uint packed = v0 | (v1 << 8u) | (v2 << 16u) | (v3 << 24u);
+
+    if ((lane & 3u) == 0u) {
+        Out[blk * 8u + (lane >> 2u)] = packed;
+    }
+
+    if (lane == 0u) {
+        Out[scaleOffset + blk] = floatBitsToUint(scale);
+    }
+}

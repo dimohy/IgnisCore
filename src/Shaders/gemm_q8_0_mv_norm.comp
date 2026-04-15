@@ -1,0 +1,140 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused RmsNorm + Q8_0 Matrix-Vector Multiply (M=1 decode) — Split Layout v3
+// C[n] = inv_rms * sum_k( A[k] * norm_weight[k] * scale[n,k/32] * quant[n,k] )
+//
+// v3 optimizations over v2:
+//   - vec4 loads for A and norm_weight: single 128-bit transactions
+//   - dot(a_v, a_v) for sq_sum accumulation
+//   - dot(q_v, an_v) for weighted dequant product
+//   - unpackQ8 helper reduces code duplication
+//
+// Split layout buffer:
+//   [scales: FP16 packed as uint16] [quants: int8 packed as uint32]
+//
+// 32×4 = 128 threads, 4 output rows per WG
+// 4x unrolled inner loop for maximum ILP
+// Each subgroup independently computes sq_sum (same A values) — no barrier needed
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA    { vec4 A_v4[]; };       // input as vec4
+layout(set = 0, binding = 1) readonly  buffer BufNorm { vec4 norm_v4[]; };    // norm weights as vec4
+layout(set = 0, binding = 2) readonly  buffer BufB    { uint B_data[]; };
+layout(set = 0, binding = 3) writeonly buffer BufC    { float C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint N;      // out_features
+    uint K;      // in_features (hidden_size, must be multiple of 32)
+    float eps;   // RmsNorm epsilon
+    uint quantOffset;  // uint32 offset where quant section starts
+};
+
+// Unpack int8×4 from uint32 to vec4 float for dot product
+vec4 unpackQ8(uint packed) {
+    return vec4(
+        float(bitfieldExtract(int(packed),  0, 8)),
+        float(bitfieldExtract(int(packed),  8, 8)),
+        float(bitfieldExtract(int(packed), 16, 8)),
+        float(bitfieldExtract(int(packed), 24, 8))
+    );
+}
+
+void main() {
+    uint n = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+
+    // Dual accumulators: raw_dot (unnormalized GEMV) + sq_sum (for RMS)
+    float raw_dot = 0.0;
+    float sq_sum = 0.0;
+
+    if (n < N) {
+        uint blocks_per_row = K >> 5u;
+        uint K4 = K >> 2u;
+        uint scale_row_base = n * blocks_per_row;
+        uint quant_row_base = quantOffset + n * K4;
+
+        // 4x unrolled main loop: 512 elements per iteration
+        uint iters4 = K4 >> 7u;
+
+        for (uint i = 0u; i < iters4; i++) {
+            uint base_off = (i << 7u) + lane;
+
+            // COALESCED READS: 4 × 32 consecutive uint32 from quant section
+            uint packed0 = B_data[quant_row_base + base_off];
+            uint packed1 = B_data[quant_row_base + base_off + 32u];
+            uint packed2 = B_data[quant_row_base + base_off + 64u];
+            uint packed3 = B_data[quant_row_base + base_off + 96u];
+
+            // --- Block 0: vec4 A load + norm_weight load + dot ---
+            vec4 a0 = A_v4[base_off];
+            vec4 nw0 = norm_v4[base_off];
+            uint elem0 = base_off << 2u;
+            uint s0 = scale_row_base + (elem0 >> 5u);
+            vec2 sp0 = unpackHalf2x16(B_data[s0 >> 1u]);
+            float sc0 = ((s0 & 1u) == 0u) ? sp0.x : sp0.y;
+            sq_sum += dot(a0, a0);
+            float ls0 = dot(unpackQ8(packed0), a0 * nw0);
+
+            // --- Block 1 ---
+            uint off1 = base_off + 32u;
+            vec4 a1 = A_v4[off1];
+            vec4 nw1 = norm_v4[off1];
+            uint elem1 = off1 << 2u;
+            uint s1 = scale_row_base + (elem1 >> 5u);
+            vec2 sp1 = unpackHalf2x16(B_data[s1 >> 1u]);
+            float sc1 = ((s1 & 1u) == 0u) ? sp1.x : sp1.y;
+            sq_sum += dot(a1, a1);
+            float ls1 = dot(unpackQ8(packed1), a1 * nw1);
+
+            // --- Block 2 ---
+            uint off2 = base_off + 64u;
+            vec4 a2 = A_v4[off2];
+            vec4 nw2 = norm_v4[off2];
+            uint elem2 = off2 << 2u;
+            uint s2 = scale_row_base + (elem2 >> 5u);
+            vec2 sp2 = unpackHalf2x16(B_data[s2 >> 1u]);
+            float sc2 = ((s2 & 1u) == 0u) ? sp2.x : sp2.y;
+            sq_sum += dot(a2, a2);
+            float ls2 = dot(unpackQ8(packed2), a2 * nw2);
+
+            // --- Block 3 ---
+            uint off3 = base_off + 96u;
+            vec4 a3 = A_v4[off3];
+            vec4 nw3 = norm_v4[off3];
+            uint elem3 = off3 << 2u;
+            uint s3 = scale_row_base + (elem3 >> 5u);
+            vec2 sp3 = unpackHalf2x16(B_data[s3 >> 1u]);
+            float sc3 = ((s3 & 1u) == 0u) ? sp3.x : sp3.y;
+            sq_sum += dot(a3, a3);
+            float ls3 = dot(unpackQ8(packed3), a3 * nw3);
+
+            raw_dot += dot(vec4(sc0, sc1, sc2, sc3), vec4(ls0, ls1, ls2, ls3));
+        }
+
+        // Remainder: single iterations for K not multiple of 512
+        uint rem_start = iters4 << 7u;
+        for (uint off = rem_start + lane; off < K4; off += 32u) {
+            uint packed = B_data[quant_row_base + off];
+            vec4 a_v = A_v4[off];
+            vec4 nw_v = norm_v4[off];
+            uint eb = off << 2u;
+            uint sa = scale_row_base + (eb >> 5u);
+            vec2 sp = unpackHalf2x16(B_data[sa >> 1u]);
+            float sc = ((sa & 1u) == 0u) ? sp.x : sp.y;
+            sq_sum += dot(a_v, a_v);
+            raw_dot += sc * dot(unpackQ8(packed), a_v * nw_v);
+        }
+    }
+
+    // Warp-level reductions (no barrier needed — each subgroup is independent)
+    raw_dot = subgroupAdd(raw_dot);
+    sq_sum = subgroupAdd(sq_sum);
+
+    if (lane == 0u && n < N) {
+        float inv_rms = inversesqrt(sq_sum / float(K) + eps);
+        C[n] = raw_dot * inv_rms;
+    }
+}

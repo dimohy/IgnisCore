@@ -1,0 +1,199 @@
+#version 450
+
+// Multi-mode GPU Decode: Decompress to FP32 vectors using configurable inverse rotation.
+// Supports 4 rotation modes via push constant rotMode:
+//   0 = IWHT (inverse Walsh-Hadamard Transform)
+//   1 = Planar (inverse 2D Givens rotation)
+//   2 = IsoFast (conj(q_L) * v)
+//   3 = IsoFull (conj(q_L) * v * q_R)
+//
+// One workgroup (256 threads) per vector.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer CompressedBuf { uint compressed[]; };
+layout(set = 0, binding = 1) readonly buffer CodebookBuf { float codebook[]; };
+layout(set = 0, binding = 2) writeonly buffer OutputBuf { float output_data[]; };
+layout(set = 0, binding = 3) readonly buffer RotParamsBuf { float rot_params[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numVecs;
+    uint dim;
+    uint mseBitWidth;
+    uint qjlEnabled;
+    uint compUintStride;
+    uint mseUintOffset;
+    uint qjlUintOffset;
+    uint numCentroids;
+    uint baseUintOffset;
+    uint outputBaseFloat;
+    uint rotMode;          // 0=IWHT, 1=Planar, 2=IsoFast, 3=IsoFull
+};
+
+shared float s_vec[512];
+shared float s_reduce[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint vecIdx = gl_WorkGroupID.x;
+    if (vecIdx >= numVecs) return;
+
+    uint elemPerThread = (dim + 255u) / 256u;
+    uint vecBase = baseUintOffset + vecIdx * compUintStride;
+
+    // === Step 1: Read norms ===
+    float l2Norm = uintBitsToFloat(compressed[vecBase]);
+    float residualNorm = qjlEnabled != 0 ? uintBitsToFloat(compressed[vecBase + 1]) : 0.0;
+
+    // === Step 2: Unpack MSE indices and centroid lookup ===
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint coordIdx = tid + e * 256u;
+        if (coordIdx < dim) {
+            // Unpack MSE index for this coordinate
+            uint mseBitOffset = coordIdx * mseBitWidth;
+            uint mseUintIdx = mseBitOffset / 32u;
+            uint mseBitInUint = mseBitOffset % 32u;
+            uint mseBase = vecBase + mseUintOffset;
+
+            uint rawVal = compressed[mseBase + mseUintIdx] >> mseBitInUint;
+            if (mseBitInUint + mseBitWidth > 32u) {
+                rawVal |= compressed[mseBase + mseUintIdx + 1u] << (32u - mseBitInUint);
+            }
+            uint idx = rawVal & ((1u << mseBitWidth) - 1u);
+
+            // Centroid lookup (in WHT domain)
+            float centroidVal = codebook[min(idx, numCentroids - 1u)];
+
+            // === Step 3: Add QJL correction if enabled ===
+            if (qjlEnabled != 0) {
+                uint qjlBase = vecBase + qjlUintOffset;
+                uint qjlUintIdx = coordIdx / 32u;
+                uint qjlBitInUint = coordIdx % 32u;
+                uint signBit = (compressed[qjlBase + qjlUintIdx] >> qjlBitInUint) & 1u;
+                float sign = signBit != 0 ? 1.0 : -1.0;
+
+                // 1-bit Lloyd-Max correction: sign * sqrt(2/pi) * (1/sqrt(D)) * residualNorm
+                float qjlScale = residualNorm * 0.7978845608 / sqrt(float(dim));
+                centroidVal += sign * qjlScale;
+            }
+
+            // === Step 4: Scale by L2 norm ===
+            s_vec[coordIdx] = centroidVal * l2Norm;
+        }
+    }
+    barrier();
+
+    // === Step 5: Inverse rotation (mode-dependent) ===
+    if (rotMode == 0u) {
+        // IWHT butterfly: log2(dim) stages, then scale by 1/D
+        for (uint len = 1u; len < dim; len <<= 1u) {
+            for (uint e = 0; e < elemPerThread; e++) {
+                uint idx = tid + e * 256u;
+                if (idx < dim / 2u) {
+                    uint block = idx / len;
+                    uint j = idx % len;
+                    uint i0 = block * 2u * len + j;
+                    uint i1 = i0 + len;
+                    float u = s_vec[i0];
+                    float v = s_vec[i1];
+                    s_vec[i0] = u + v;
+                    s_vec[i1] = u - v;
+                }
+            }
+            barrier();
+        }
+        // Scale by 1/D (WHT normalization)
+        float invD = 1.0 / float(dim);
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint coordIdx = tid + e * 256u;
+            if (coordIdx < dim) {
+                s_vec[coordIdx] *= invD;
+            }
+        }
+        barrier();
+    } else if (rotMode == 1u) {
+        // Inverse Planar (2D Givens): (x, y) = (c*x' + s*y', -s*x' + c*y')
+        uint numPairs = dim / 2u;
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint pIdx = tid + e * 256u;
+            if (pIdx < numPairs) {
+                uint base2 = pIdx * 2u;
+                float x = s_vec[base2];
+                float y = s_vec[base2 + 1u];
+                float c = rot_params[pIdx * 2u];
+                float s = rot_params[pIdx * 2u + 1u];
+                s_vec[base2]      =  c * x + s * y;
+                s_vec[base2 + 1u] = -s * x + c * y;
+            }
+        }
+        barrier();
+    } else if (rotMode == 2u) {
+        // Inverse IsoFast: conj(q_L) * v
+        uint numGroups = dim / 4u;
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint gIdx = tid + e * 256u;
+            if (gIdx < numGroups) {
+                uint base4 = gIdx * 4u;
+                vec4 v = vec4(s_vec[base4], s_vec[base4 + 1u],
+                              s_vec[base4 + 2u], s_vec[base4 + 3u]);
+                uint rOff = gIdx * 4u;
+                vec4 qLc = vec4(rot_params[rOff], -rot_params[rOff + 1u],
+                                -rot_params[rOff + 2u], -rot_params[rOff + 3u]);
+                vec4 res;
+                res.x = qLc.x*v.x - qLc.y*v.y - qLc.z*v.z - qLc.w*v.w;
+                res.y = qLc.x*v.y + qLc.y*v.x + qLc.z*v.w - qLc.w*v.z;
+                res.z = qLc.x*v.z - qLc.y*v.w + qLc.z*v.x + qLc.w*v.y;
+                res.w = qLc.x*v.w + qLc.y*v.z - qLc.z*v.y + qLc.w*v.x;
+                s_vec[base4]      = res.x;
+                s_vec[base4 + 1u] = res.y;
+                s_vec[base4 + 2u] = res.z;
+                s_vec[base4 + 3u] = res.w;
+            }
+        }
+        barrier();
+    } else {
+        // Inverse IsoFull: conj(q_L) * v * q_R
+        uint numGroups = dim / 4u;
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint gIdx = tid + e * 256u;
+            if (gIdx < numGroups) {
+                uint base4 = gIdx * 4u;
+                vec4 v = vec4(s_vec[base4], s_vec[base4 + 1u],
+                              s_vec[base4 + 2u], s_vec[base4 + 3u]);
+                uint rOff = gIdx * 8u;
+                vec4 qLc = vec4(rot_params[rOff], -rot_params[rOff + 1u],
+                                -rot_params[rOff + 2u], -rot_params[rOff + 3u]);
+                vec4 qR = vec4(rot_params[rOff + 4u], rot_params[rOff + 5u],
+                               rot_params[rOff + 6u], rot_params[rOff + 7u]);
+                // temp = conj(q_L) * v
+                vec4 t;
+                t.x = qLc.x*v.x - qLc.y*v.y - qLc.z*v.z - qLc.w*v.w;
+                t.y = qLc.x*v.y + qLc.y*v.x + qLc.z*v.w - qLc.w*v.z;
+                t.z = qLc.x*v.z - qLc.y*v.w + qLc.z*v.x + qLc.w*v.y;
+                t.w = qLc.x*v.w + qLc.y*v.z - qLc.z*v.y + qLc.w*v.x;
+                // result = temp * q_R
+                vec4 res;
+                res.x = t.x*qR.x - t.y*qR.y - t.z*qR.z - t.w*qR.w;
+                res.y = t.x*qR.y + t.y*qR.x + t.z*qR.w - t.w*qR.z;
+                res.z = t.x*qR.z - t.y*qR.w + t.z*qR.x + t.w*qR.y;
+                res.w = t.x*qR.w + t.y*qR.z - t.z*qR.y + t.w*qR.x;
+                s_vec[base4]      = res.x;
+                s_vec[base4 + 1u] = res.y;
+                s_vec[base4 + 2u] = res.z;
+                s_vec[base4 + 3u] = res.w;
+            }
+        }
+        barrier();
+    }
+
+    // Scale by 1/sqrt(D) (undo sqrt(D) scaling from encode)
+    float invSqrtD = 1.0 / sqrt(float(dim));
+
+    // === Step 6: Write decoded vector to output ===
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint coordIdx = tid + e * 256u;
+        if (coordIdx < dim) {
+            output_data[outputBaseFloat + vecIdx * dim + coordIdx] = s_vec[coordIdx] * invSqrtD;
+        }
+    }
+}

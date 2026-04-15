@@ -1,0 +1,69 @@
+#version 450
+
+// Attention Score: scores[h][q][k] = Q[h][q] · K[h][k] / sqrt(head_dim)
+// - GQA: kv_head = h / gqa_factor
+// - Causal mask: q_pos <= k_pos (1-based position in KV cache)
+// - Sliding window: if window > 0, mask out |q_pos - k_pos| > window
+//
+// Q: [num_q_heads, q_len, head_dim]
+// K: [num_kv_heads, kv_len, head_dim]  (from KV cache)
+// scores: [num_q_heads, q_len, kv_len]
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float K[]; };
+layout(set = 0, binding = 2) writeonly buffer ScoreBuf { float scores[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint q_len;
+    uint kv_len;
+    uint head_dim;
+    float inv_sqrt_dim;  // 1.0 / sqrt(head_dim)
+    uint sliding_window; // 0 = full attention
+    uint pos_offset;     // position offset of first query token in KV cache
+    uint max_seq_len;    // KV cache stride per head
+};
+
+void main() {
+    // x = kv position index, y = query position index
+    uint k_idx = gl_GlobalInvocationID.x;
+    uint q_idx = gl_GlobalInvocationID.y;
+    uint h = gl_WorkGroupID.z;  // head index
+
+    if (q_idx >= q_len || k_idx >= kv_len || h >= num_q_heads) return;
+
+    // GQA: map Q head → KV head
+    uint kv_h = h * num_kv_heads / num_q_heads;
+
+    // Causal mask: query at position (pos_offset + q_idx) cannot attend to key at position k_idx
+    // Key positions are 0..kv_len-1 in the cache
+    uint q_pos = pos_offset + q_idx;
+    if (k_idx > q_pos) {
+        // Future token — mask with -inf
+        uint out_idx = h * q_len * kv_len + q_idx * kv_len + k_idx;
+        scores[out_idx] = -1.0e30;
+        return;
+    }
+
+    // Sliding window mask
+    if (sliding_window > 0 && q_pos >= k_idx + sliding_window) {
+        uint out_idx = h * q_len * kv_len + q_idx * kv_len + k_idx;
+        scores[out_idx] = -1.0e30;
+        return;
+    }
+
+    // Dot product Q[h][q_idx] · K[kv_h][k_idx]
+    float sum = 0.0;
+    uint q_offset = h * q_len * head_dim + q_idx * head_dim;
+    uint k_offset = kv_h * max_seq_len * head_dim + k_idx * head_dim;
+
+    for (uint d = 0; d < head_dim; d++) {
+        sum += Q[q_offset + d] * K[k_offset + d];
+    }
+
+    uint out_idx = h * q_len * kv_len + q_idx * kv_len + k_idx;
+    scores[out_idx] = sum * inv_sqrt_dim;
+}

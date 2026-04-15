@@ -1,0 +1,27 @@
+#version 450
+
+// Embedding lookup: output[i * dim + j] = embedding_table[token_ids[i] * dim + j]
+// 워크그룹: x = dim 요소 인덱스, y = 시퀀스 인덱스
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbeddingTable { float table[]; };
+layout(set = 0, binding = 1) readonly buffer TokenIds { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float out_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint seq_len;
+    uint dim;
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = seq_len * dim;
+    if (idx >= total) return;
+
+    uint seq_idx = idx / dim;
+    uint dim_idx = idx % dim;
+    uint token_id = ids[seq_idx];
+
+    out_data[idx] = table[token_id * dim + dim_idx];
+}
