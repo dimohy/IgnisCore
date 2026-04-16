@@ -176,17 +176,12 @@ public sealed unsafe class TransformerEngine : IDisposable
 
         // Enable descriptor set caching for decode (seqLen=1): buffers are static across tokens
         bool isDecode = seqLen == 1;
-        // NOTE: descriptor cache disabled due to SwapHidden() vs replay conflict.
-        // Root cause (confirmed via IGNIS_DSCACHE_DIAG session 49):
-        //   - Record token: alloc=998 update=998 → correct output
-        //   - Replay token: replayIdx=998 (all consumed) → garbage output
-        //   SwapHidden() rotates HiddenA/HiddenB buffer references between tokens,
-        //   but cached descriptor sets hold stale VkBuffer handles from prior token.
-        // Fix requires one of:
-        //   1) Eliminate SwapHidden; use explicit ping-pong with per-step buffer choice
-        //   2) Include VkBuffer handle in replay key so mismatch invalidates cache
-        //   3) Ensure even swap count per layer so token-boundary state is identical
-        if (false && isDecode && !_ops.DescriptorCacheEnabled)
+        // DSCache: replay descriptor sets across decode tokens.
+        // Buffer-handle validation added (commit TBD) handles SwapHidden() rotation:
+        // when ping-pong buffers swap, UpdateDescriptorSet detects the mismatch and
+        // rebinds the cached descriptor set via actual vkUpdateDescriptorSets instead
+        // of blindly skipping. Fast path (identical bindings) still skips the Vulkan call.
+        if (isDecode && !_ops.DescriptorCacheEnabled)
             _ops.DescriptorCacheEnabled = true;
         else if (!isDecode && _ops.DescriptorCacheEnabled)
         {

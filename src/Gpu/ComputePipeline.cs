@@ -18,6 +18,8 @@ public sealed unsafe class ComputePipeline : IDisposable
     // Sequential descriptor set replay (controlled by TensorOps)
     // Eliminates vkAllocateDescriptorSets + vkUpdateDescriptorSets in decode.
     internal static List<DescriptorSet>? ReplayList;
+    // Parallel list: recorded buffer handles for each descriptor set (for stale-binding detection)
+    internal static List<ulong[]>? ReplayBufferHandles;
     internal static int ReplayIdx;
     internal static bool ReplayActive;
     internal static bool ReplayRecording;
@@ -25,6 +27,8 @@ public sealed unsafe class ComputePipeline : IDisposable
     // Diagnostics: count Allocate/Update calls to verify pairing
     internal static int DiagAllocCount;
     internal static int DiagUpdateCount;
+    internal static int DiagReplayHits;  // replay with matching buffers (skipped update)
+    internal static int DiagReplayMisses; // replay with mismatched buffers (forced update)
 
     public Pipeline Pipeline => _pipeline;
     public PipelineLayout PipelineLayout => _pipelineLayout;
@@ -88,16 +92,56 @@ public sealed unsafe class ComputePipeline : IDisposable
         ReadOnlySpan<(uint Binding, Silk.NET.Vulkan.Buffer Buffer, ulong Size)> bufferBindings)
     {
         DiagUpdateCount++;
-        // Replay mode: skip vkUpdateDescriptorSets (bindings unchanged from previous decode)
-        if (ReplayActive && ReplayList is not null && ReplayIdx < ReplayList.Count)
+        // Replay mode: check buffer handles against recorded ones.
+        // If match → skip vkUpdateDescriptorSets (bindings unchanged, fast path).
+        // If mismatch (e.g. SwapHidden rotated ping-pong buffers) → force actual update.
+        bool forceUpdate = false;
+        if (ReplayActive && ReplayList is not null && ReplayBufferHandles is not null && ReplayIdx < ReplayList.Count)
         {
+            var recorded = ReplayBufferHandles[ReplayIdx];
+            bool match = recorded.Length == bufferBindings.Length;
+            if (match)
+            {
+                for (int i = 0; i < bufferBindings.Length; i++)
+                {
+                    if (recorded[i] != bufferBindings[i].Buffer.Handle)
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+            }
+            if (match)
+            {
+                DiagReplayHits++;
+                ReplayIdx++;
+                return; // fast path: identical bindings, skip vkUpdateDescriptorSets
+            }
+            // Mismatch: update recorded handles and perform real vkUpdateDescriptorSets on the cached ds
+            DiagReplayMisses++;
+            for (int i = 0; i < bufferBindings.Length; i++)
+                recorded[i] = bufferBindings[i].Buffer.Handle;
+            // Keep recorded.Length if same size; replace otherwise
+            if (recorded.Length != bufferBindings.Length)
+            {
+                var fresh = new ulong[bufferBindings.Length];
+                for (int i = 0; i < bufferBindings.Length; i++)
+                    fresh[i] = bufferBindings[i].Buffer.Handle;
+                ReplayBufferHandles[ReplayIdx] = fresh;
+            }
             ReplayIdx++;
-            return;
+            forceUpdate = true;
         }
 
-        // Recording mode: save descriptor set for future replay
-        if (ReplayRecording && ReplayList is not null)
+        // Recording mode: save descriptor set + buffer handles for future replay
+        if (!forceUpdate && ReplayRecording && ReplayList is not null && ReplayBufferHandles is not null)
+        {
             ReplayList.Add(descriptorSet);
+            var handles = new ulong[bufferBindings.Length];
+            for (int i = 0; i < bufferBindings.Length; i++)
+                handles[i] = bufferBindings[i].Buffer.Handle;
+            ReplayBufferHandles.Add(handles);
+        }
 
         Span<WriteDescriptorSet> writes = stackalloc WriteDescriptorSet[bufferBindings.Length];
         Span<DescriptorBufferInfo> bufferInfos = stackalloc DescriptorBufferInfo[bufferBindings.Length];

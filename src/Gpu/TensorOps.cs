@@ -30,6 +30,7 @@ public sealed unsafe class TensorOps : IDisposable
 
     // Sequential descriptor set replay for decode
     private readonly List<DescriptorSet> _dsReplayList = [];
+    private readonly List<ulong[]> _dsReplayBufferHandles = [];
     private bool _dsReplayRecording; // true = first pass, recording DS sequence
     private bool _dsReplayActive;    // true = subsequent passes, replaying
 
@@ -67,12 +68,14 @@ public sealed unsafe class TensorOps : IDisposable
                 pipeline.ResetPool();
         }
         _dsReplayList.Clear();
+        _dsReplayBufferHandles.Clear();
         _dsReplayActive = false;
         _dsReplayRecording = false;
 
         ComputePipeline.ReplayActive = false;
         ComputePipeline.ReplayRecording = false;
         ComputePipeline.ReplayList = null;
+        ComputePipeline.ReplayBufferHandles = null;
         ComputePipeline.ReplayIdx = 0;
     }
 
@@ -1785,6 +1788,7 @@ public sealed unsafe class TensorOps : IDisposable
             ComputePipeline.ReplayActive = true;
             ComputePipeline.ReplayRecording = false;
             ComputePipeline.ReplayList = _dsReplayList;
+            ComputePipeline.ReplayBufferHandles = _dsReplayBufferHandles;
             ComputePipeline.ReplayIdx = 0;
             _dsReplayActive = true;
             _dsReplayRecording = false;
@@ -1794,6 +1798,7 @@ public sealed unsafe class TensorOps : IDisposable
             ComputePipeline.ReplayActive = false;
             ComputePipeline.ReplayRecording = true;
             ComputePipeline.ReplayList = _dsReplayList;
+            ComputePipeline.ReplayBufferHandles = _dsReplayBufferHandles;
             ComputePipeline.ReplayIdx = 0;
             _dsReplayActive = false;
             _dsReplayRecording = true;
@@ -1803,11 +1808,14 @@ public sealed unsafe class TensorOps : IDisposable
             ComputePipeline.ReplayActive = false;
             ComputePipeline.ReplayRecording = false;
             ComputePipeline.ReplayList = null;
+            ComputePipeline.ReplayBufferHandles = null;
             _dsReplayActive = false;
             _dsReplayRecording = false;
         }
         ComputePipeline.DiagAllocCount = 0;
         ComputePipeline.DiagUpdateCount = 0;
+        ComputePipeline.DiagReplayHits = 0;
+        ComputePipeline.DiagReplayMisses = 0;
     }
 
     /// <summary>
@@ -1989,7 +1997,8 @@ public sealed unsafe class TensorOps : IDisposable
         {
             Console.WriteLine($"  [DSCache] mode={(_dsReplayActive ? "replay" : "record")} " +
                 $"alloc={ComputePipeline.DiagAllocCount} update={ComputePipeline.DiagUpdateCount} " +
-                $"replayIdx={ComputePipeline.ReplayIdx} listCount={_dsReplayList.Count}");
+                $"replayIdx={ComputePipeline.ReplayIdx} listCount={_dsReplayList.Count} " +
+                $"hits={ComputePipeline.DiagReplayHits} misses={ComputePipeline.DiagReplayMisses}");
         }
 
         // Disable replay state after batch
