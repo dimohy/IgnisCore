@@ -2,13 +2,14 @@
 
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// Fused RmsNorm + Q8_0 Matrix-Vector Multiply (M=1 decode) — Interleaved Padded Blocks
+// Fused RmsNorm + Q8_0 Matrix-Vector Multiply (M=1 decode) — Compact Q8_0 Blocks
 // C[n] = inv_rms * sum_k( A[k] * norm_weight[k] * scale[n,k/32] * quant[n,k] )
 //
-// Buffer layout: 9 × uint32 per padded block
-//   Word 0: FP16 scale (lower 16 bits)
-//   Words 1-8: 32 int8 quants packed as 8 × uint32
+// Buffer layout: 17 × uint16 per block (compact Q8_0, 34 bytes)
+//   Half 0: FP16 scale
+//   Halves 1-16: 32 int8 quants packed as 16 × uint16
 //
 // 32×4 = 128 threads, 4 output rows per WG
 // 2× block unrolling for instruction-level parallelism
@@ -18,7 +19,7 @@ layout(local_size_x = 32, local_size_y = 4) in;
 
 layout(set = 0, binding = 0) readonly  buffer BufA    { vec4 A_v4[]; };       // input as vec4
 layout(set = 0, binding = 1) readonly  buffer BufNorm { vec4 norm_v4[]; };    // norm weights as vec4
-layout(set = 0, binding = 2) readonly  buffer BufB    { uint B_data[]; };
+layout(set = 0, binding = 2) readonly  buffer BufB    { uint16_t B_data[]; };
 layout(set = 0, binding = 3) writeonly buffer BufC    { float C[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -47,7 +48,7 @@ void main() {
 
     if (n < N) {
         uint blocks_per_row = K >> 5u;
-        uint row_base = n * blocks_per_row * 9u;
+        uint row_base = n * blocks_per_row * 17u;
 
         // 2× block unrolling: stride = 64 (32 threads × 2 blocks)
         uint iters2 = blocks_per_row >> 6u;  // floor(blocks / 64)
@@ -55,22 +56,22 @@ void main() {
 
         for (uint i = 0u; i < iters2; i++, b += 64u) {
             // --- Block 0 ---
-            uint bb0 = row_base + b * 9u;
-            float sc0 = unpackHalf2x16(B_data[bb0]).x;
+            uint bb0 = row_base + b * 17u;
+            float sc0 = unpackHalf2x16(uint(B_data[bb0])).x;
             uint a0 = b << 3u;
 
             // --- Block 1 (always valid in full iterations) ---
             uint b1 = b + 32u;
-            uint bb1 = row_base + b1 * 9u;
-            float sc1 = unpackHalf2x16(B_data[bb1]).x;
+            uint bb1 = row_base + b1 * 17u;
+            float sc1 = unpackHalf2x16(uint(B_data[bb1])).x;
             uint a1 = b1 << 3u;
 
             float dot0 = 0.0;
             float dot1 = 0.0;
 
             [[unroll]] for (uint w = 0u; w < 8u; w++) {
-                uint q0 = B_data[bb0 + 1u + w];
-                uint q1 = B_data[bb1 + 1u + w];
+                uint q0 = pack32(u16vec2(B_data[bb0 + 1u + w*2u], B_data[bb0 + 2u + w*2u]));
+                uint q1 = pack32(u16vec2(B_data[bb1 + 1u + w*2u], B_data[bb1 + 2u + w*2u]));
                 vec4 av0 = A_v4[a0 + w];
                 vec4 nw0 = norm_v4[a0 + w];
                 vec4 av1 = A_v4[a1 + w];
@@ -86,8 +87,8 @@ void main() {
 
         // Remainder: single-block loop
         for (; b < blocks_per_row; b += 32u) {
-            uint bb = row_base + b * 9u;
-            float sc = unpackHalf2x16(B_data[bb]).x;
+            uint bb = row_base + b * 17u;
+            float sc = unpackHalf2x16(uint(B_data[bb])).x;
             uint a_base = b << 3u;
             float block_dot = 0.0;
 
@@ -95,7 +96,7 @@ void main() {
                 vec4 av = A_v4[a_base + w];
                 vec4 nw = norm_v4[a_base + w];
                 sq_sum += dot(av, av);
-                block_dot += dot(unpackQ8(B_data[bb + 1u + w]), av * nw);
+                block_dot += dot(unpackQ8(pack32(u16vec2(B_data[bb + 1u + w*2u], B_data[bb + 2u + w*2u]))), av * nw);
             }
 
             raw_dot += sc * block_dot;

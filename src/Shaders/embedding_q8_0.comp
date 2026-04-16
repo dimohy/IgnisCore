@@ -1,15 +1,17 @@
 #version 450
 
-// Q8_0 Embedding lookup — Interleaved Padded Blocks
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Q8_0 Embedding lookup — Compact Q8_0 Blocks
 // output[i*dim+j] = scale[token_id, j/32] * quant[token_id, j]
 //
-// Buffer layout: 9 × uint32 per block (padded from 34-byte GGUF blocks)
-//   Word 0: FP16 scale (lower 16 bits, upper zero)
-//   Words 1-8: 32 int8 quants packed as 8 × uint32
+// Buffer layout: 17 × uint16 per block (compact Q8_0, 34 bytes)
+//   Half 0: FP16 scale
+//   Halves 1-16: 32 int8 quants packed as 16 × uint16
 
 layout(local_size_x = 256) in;
 
-layout(set = 0, binding = 0) readonly  buffer EmbeddingTable { uint table_data[]; };
+layout(set = 0, binding = 0) readonly  buffer EmbeddingTable { uint16_t table_data[]; };
 layout(set = 0, binding = 1) readonly  buffer TokenIds { uint ids[]; };
 layout(set = 0, binding = 2) writeonly buffer Output { float out_data[]; };
 
@@ -32,17 +34,16 @@ void main() {
     uint block_in_row = dim_idx >> 5u;      // which block in the row
     uint elem_in_block = dim_idx & 31u;     // element position within block
 
-    // Block base word index: 9 words per padded block
-    uint block_base = (token_id * blocks_per_row + block_in_row) * 9u;
+    // Block base: 17 uint16 per compact block
+    uint block_base = (token_id * blocks_per_row + block_in_row) * 17u;
 
-    // Scale: FP16 in lower 16 bits of word 0
-    float scale = unpackHalf2x16(table_data[block_base]).x;
+    // Scale: FP16 in half 0
+    float scale = unpackHalf2x16(uint(table_data[block_base])).x;
 
-    // Quant: int8 within words 1-8
-    uint word_idx = elem_in_block >> 2u;    // which uint32 (0-7)
-    uint byte_idx = elem_in_block & 3u;     // which byte in that uint32
-    uint packed = table_data[block_base + 1u + word_idx];
-    int quant = bitfieldExtract(int(packed), int(byte_idx * 8u), 8);
+    // Quant: int8 within halves 1-16
+    uint half_idx = elem_in_block >> 1u;    // which uint16 (0-15)
+    uint byte_idx = elem_in_block & 1u;     // which byte in that uint16
+    int quant = bitfieldExtract(int(uint(table_data[block_base + 1u + half_idx])), int(byte_idx * 8u), 8);
 
     out_data[idx] = scale * float(quant);
 }

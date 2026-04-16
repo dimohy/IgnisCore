@@ -250,6 +250,38 @@ public sealed class GgufFile : IDisposable
     }
 
     /// <summary>
+    /// Streaming read of Q8_0 tensor data in compact 34-byte native format (no padding).
+    /// Each block: 2 bytes FP16 scale + 32 bytes int8 quants = 34 bytes.
+    /// The callback receives (byte[] chunk, int validBytes, long byteOffset).
+    /// </summary>
+    public void ReadQ8_0CompactChunked(string name, int chunkBlocks, Action<byte[], int, long> onChunk)
+    {
+        var info = _tensors[name];
+        if (info.Type != GgmlType.Q8_0)
+            throw new NotSupportedException($"ReadQ8_0CompactChunked requires Q8_0 type, got: {info.Type}");
+
+        long physicalOffset = _dataOffset + info.Offset;
+        long totalElements = info.ElementCount;
+        long totalBlocks = totalElements / Q8_0_BlockSize;
+
+        int bytesPerChunk = chunkBlocks * Q8_0_BytesPerBlock;
+        var rawBuf = new byte[bytesPerChunk];
+        long blockOffset = 0;
+        long byteOffset = 0;
+
+        while (blockOffset < totalBlocks)
+        {
+            int thisBlocks = (int)Math.Min(chunkBlocks, totalBlocks - blockOffset);
+            int rawBytes = thisBlocks * Q8_0_BytesPerBlock;
+            _accessor.ReadArray(physicalOffset + blockOffset * Q8_0_BytesPerBlock, rawBuf, 0, rawBytes);
+
+            onChunk(rawBuf, rawBytes, byteOffset);
+            byteOffset += rawBytes;
+            blockOffset += thisBlocks;
+        }
+    }
+
+    /// <summary>
     /// Split-layout Q8_0 read: scales and quants in separate contiguous sections.
     /// GPU buffer layout: [scales: FP16 packed as uint16[totalBlocks]] [quants: int8[totalElements] packed as uint32[totalElements/4]]
     /// onScaleChunk: receives (ushort[], validCount, scaleValueOffset)

@@ -1,34 +1,28 @@
 #version 450
 
 #extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Q8_0 (interleaved padded) × float activation → float output
+// Q8_0 (compact 34-byte) × float activation → float output
 // Inline Q8_1 quantization + hardware int8 dot product (dotPacked4x8EXT / DP4a)
 //
-// Eliminates separate quantize dispatch: float input → quantize per-block → DP4a
-//
-// Weight B: Q8_0 interleaved padded blocks (9 × uint32 each)
-//   Word 0: FP16 scale (lower 16 bits)
-//   Words 1-8: 32 int8 quants packed as 8 × uint32
+// Weight B: compact Q8_0 blocks (17 × uint16 = 34 bytes each)
+//   uint16[0]: FP16 scale
+//   uint16[1..16]: 32 int8 quants (2 per uint16)
 //
 // Activation A: float32 vector (quantized inline per block of 32 elements)
-//   - Groups of 4 threads share one Q8_0 block
-//   - Each thread handles 8 activation elements within the block
-//   - Block max via subgroupShuffle (4-thread exchange)
-//   - Quantize: int8 = clamp(round(val * 127 / max), -128, 127)
-//   - Pack 4 int8 into uint32 for dotPacked4x8EXT
 //
 // Design: local_size = 32×4, 4 output rows per WG
 
 layout(local_size_x = 32, local_size_y = 4) in;
 
-layout(set = 0, binding = 0) readonly  buffer BufA { float A_data[]; };  // float activation
-layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_data[]; };  // Q8_0 weight (interleaved)
-layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };       // output
+layout(set = 0, binding = 0) readonly  buffer BufA { float    A_data[]; };  // float activation
+layout(set = 0, binding = 1) readonly  buffer BufB { uint16_t B_data[]; };  // Q8_0 weight (compact)
+layout(set = 0, binding = 2) writeonly buffer BufC { float    C[]; };       // output
 
 layout(push_constant) uniform PushConstants {
     uint M;               // must be 1
@@ -44,14 +38,14 @@ void main() {
 
     if (n < N) {
         uint blocks_per_row = K >> 5u;
-        uint row_base = n * blocks_per_row * 9u;
+        uint row_base = n * blocks_per_row * 17u;  // 17 uint16 per block
 
         // Block-group info: 4 lanes share one Q8_0 block of 32 elements
-        uint group_base = lane & ~3u;  // first lane in group (0, 4, 8, ..., 28)
+        uint group_base = lane & ~3u;
         uint lane_in_group = lane & 3u;
 
         for (uint b = lane >> 2u; b < blocks_per_row; b += 8u) {
-            uint block_base = row_base + b * 9u;
+            uint block_base = row_base + b * 17u;
             uint elem_base = b * 32u + lane_in_group * 8u;
 
             // Read 8 float activation values
@@ -92,18 +86,19 @@ void main() {
             uint a_packed1 = (uint(q4) & 0xFFu) | ((uint(q5) & 0xFFu) << 8u)
                            | ((uint(q6) & 0xFFu) << 16u) | ((uint(q7) & 0xFFu) << 24u);
 
-            // Load weight quants from interleaved block
-            // lane_in_group 0 → words 1,2; lane_in_group 1 → words 3,4; etc.
-            uint w0 = B_data[block_base + 1u + lane_in_group * 2u];
-            uint w1 = B_data[block_base + 2u + lane_in_group * 2u];
+            // Load weight quants from compact block via uint16 pairs → uint32
+            // lane_in_group 0 → uint16[1,2,3,4]; lane_in_group 1 → uint16[5,6,7,8]; etc.
+            uint q_off = block_base + 1u + lane_in_group * 4u;
+            int32_t w0 = int32_t(pack32(i16vec2(B_data[q_off], B_data[q_off + 1u])));
+            int32_t w1 = int32_t(pack32(i16vec2(B_data[q_off + 2u], B_data[q_off + 3u])));
 
             // DP4a signed int8 dot product
-            int32_t dot0 = dotPacked4x8EXT(int32_t(w0), int32_t(a_packed0));
-            int32_t dot1 = dotPacked4x8EXT(int32_t(w1), int32_t(a_packed1));
+            int32_t dot0 = dotPacked4x8EXT(w0, int32_t(a_packed0));
+            int32_t dot1 = dotPacked4x8EXT(w1, int32_t(a_packed1));
             int dot_sum = int(dot0) + int(dot1);
 
-            // Weight scale (FP16 from word 0)
-            float w_scale = unpackHalf2x16(B_data[block_base]).x;
+            // Weight scale (FP16 from uint16[0])
+            float w_scale = unpackHalf2x16(uint(B_data[block_base])).x;
 
             sum += float(dot_sum) * w_scale * a_scale;
         }

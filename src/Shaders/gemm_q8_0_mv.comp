@@ -1,13 +1,14 @@
 #version 450
 
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// Q8_0 Matrix-Vector Multiply (M=1 decode) — Interleaved Padded Blocks
+// Q8_0 Matrix-Vector Multiply (M=1 decode) — Compact Q8_0 Blocks
 // C[n] = sum_k( A[k] * scale[n,k/32] * quant[n,k] )
 //
-// Buffer layout: 9 × uint32 per padded block
-//   Word 0: FP16 scale (lower 16 bits)
-//   Words 1-8: 32 int8 quants packed as 8 × uint32
+// Buffer layout: 17 × uint16 per block (compact Q8_0, 34 bytes)
+//   Half 0: FP16 scale
+//   Halves 1-16: 32 int8 quants packed as 16 × uint16
 //
 // Design: local_size = 32×4, 4 output rows per WG
 //   Each warp of 32 threads processes one output row
@@ -17,7 +18,7 @@
 layout(local_size_x = 32, local_size_y = 4) in;
 
 layout(set = 0, binding = 0) readonly  buffer BufA { vec4 A_v4[]; };    // input vector as vec4
-layout(set = 0, binding = 1) readonly  buffer BufB { uint B_data[]; };  // interleaved Q8_0 buffer
+layout(set = 0, binding = 1) readonly  buffer BufB { uint16_t B_data[]; };  // compact Q8_0 buffer
 layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -44,25 +45,25 @@ void main() {
 
     if (n < N) {
         uint blocks_per_row = K >> 5u;
-        uint row_base = n * blocks_per_row * 9u;  // 9 words per padded block
+        uint row_base = n * blocks_per_row * 17u;  // 17 uint16 per compact block
 
         for (uint b = lane; b < blocks_per_row; b += 32u) {
-            uint block_base = row_base + b * 9u;
+            uint block_base = row_base + b * 17u;
 
-            // Scale: FP16 from lower 16 bits of word 0
-            float scale = unpackHalf2x16(B_data[block_base]).x;
+            // Scale: FP16 in half 0
+            float scale = unpackHalf2x16(uint(B_data[block_base])).x;
 
             // Dot product: 8 vec4 loads × dot(unpackQ8, A_v4)
             uint a_base = b << 3u;  // b * 8 (8 vec4 per block)
             float block_dot = 0.0;
-            block_dot += dot(unpackQ8(B_data[block_base + 1u]), A_v4[a_base]);
-            block_dot += dot(unpackQ8(B_data[block_base + 2u]), A_v4[a_base + 1u]);
-            block_dot += dot(unpackQ8(B_data[block_base + 3u]), A_v4[a_base + 2u]);
-            block_dot += dot(unpackQ8(B_data[block_base + 4u]), A_v4[a_base + 3u]);
-            block_dot += dot(unpackQ8(B_data[block_base + 5u]), A_v4[a_base + 4u]);
-            block_dot += dot(unpackQ8(B_data[block_base + 6u]), A_v4[a_base + 5u]);
-            block_dot += dot(unpackQ8(B_data[block_base + 7u]), A_v4[a_base + 6u]);
-            block_dot += dot(unpackQ8(B_data[block_base + 8u]), A_v4[a_base + 7u]);
+            block_dot += dot(unpackQ8(pack32(u16vec2(B_data[block_base + 1u], B_data[block_base + 2u]))), A_v4[a_base]);
+            block_dot += dot(unpackQ8(pack32(u16vec2(B_data[block_base + 3u], B_data[block_base + 4u]))), A_v4[a_base + 1u]);
+            block_dot += dot(unpackQ8(pack32(u16vec2(B_data[block_base + 5u], B_data[block_base + 6u]))), A_v4[a_base + 2u]);
+            block_dot += dot(unpackQ8(pack32(u16vec2(B_data[block_base + 7u], B_data[block_base + 8u]))), A_v4[a_base + 3u]);
+            block_dot += dot(unpackQ8(pack32(u16vec2(B_data[block_base + 9u], B_data[block_base + 10u]))), A_v4[a_base + 4u]);
+            block_dot += dot(unpackQ8(pack32(u16vec2(B_data[block_base + 11u], B_data[block_base + 12u]))), A_v4[a_base + 5u]);
+            block_dot += dot(unpackQ8(pack32(u16vec2(B_data[block_base + 13u], B_data[block_base + 14u]))), A_v4[a_base + 6u]);
+            block_dot += dot(unpackQ8(pack32(u16vec2(B_data[block_base + 15u], B_data[block_base + 16u]))), A_v4[a_base + 7u]);
 
             sum += scale * block_dot;
         }

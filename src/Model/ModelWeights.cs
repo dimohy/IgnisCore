@@ -430,21 +430,20 @@ public sealed class ModelWeights : IDisposable
             }
             else if (info.Type is GgmlType.Q8_0)
             {
-                // Q8_0 interleaved padded blocks: 9 × uint32 per block (36 bytes)
-                // Word[0] = FP16 scale (lower 16 bits), Word[1..8] = 32 int8 quants
+                // Q8_0 compact blocks: 34 bytes per block (2B FP16 scale + 32B int8 quants)
+                // No padding — raw GGUF format uploaded directly to GPU
                 long totalBlocks = totalElements / 32;
-                ulong byteSize = (ulong)(totalBlocks * 9 * sizeof(uint));
-                Console.Write($"\n    [{_tensors.Count}] {hfName}: Q8_0 {string.Join("x", info.Shape)} => {byteSize / (1024 * 1024)}MB Q8_0-Interleaved");
+                ulong byteSize = (ulong)(totalBlocks * 34);
+                Console.Write($"\n    [{_tensors.Count}] {hfName}: Q8_0 {string.Join("x", info.Shape)} => {byteSize / (1024 * 1024)}MB Q8_0-Compact");
 
                 var (device, deviceMem) = _bufferManager.CreateDeviceBuffer(byteSize);
                 const int chunkBlocks = 1024 * 1024;
 
-                _ggufFile.ReadQ8_0AsPaddedUint32Chunked(ggufName, chunkBlocks,
-                    (chunkData, validWords, wordOffset) =>
+                _ggufFile.ReadQ8_0CompactChunked(ggufName, chunkBlocks,
+                    (chunkData, validBytes, byteOffset) =>
                     {
-                        ulong destByteOffset = (ulong)wordOffset * sizeof(uint);
                         _bufferManager.UploadToDeviceBufferChunkedAtOffset(device,
-                            chunkData.AsSpan(0, validWords), destByteOffset);
+                            chunkData.AsSpan(0, validBytes), (ulong)byteOffset);
                     });
 
                 _tensors[hfName] = new GpuTensor(device, deviceMem, info.Shape,

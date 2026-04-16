@@ -1,33 +1,31 @@
 #version 450
 
 #extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Q8_0 (interleaved padded) × Q8_1 (quantized activation) Matrix-Vector Multiply
+// Q8_0 (compact 34-byte) × Q8_1 (quantized activation) Matrix-Vector Multiply
 // using hardware int8 dot product (dotPacked4x8EXT / DP4a)
 //
 // C[n] = sum_blk( w_scale[n,blk] * a_scale[blk] * dotProduct(w_qs[n,blk], a_qs[blk]) )
 //
-// Weight B: interleaved Q8_0 padded blocks (9 × uint32 each)
-//   Word 0: FP16 scale (lower 16 bits)
-//   Words 1-8: 32 int8 quants packed as 8 × uint32
+// Weight B: compact Q8_0 blocks (17 × uint16 = 34 bytes each)
+//   uint16[0]: FP16 scale
+//   uint16[1..16]: 32 int8 quants (2 per uint16)
 //
 // Activation A: Q8_1 format (from quantize_q8_1 shader)
 //   [int8 quants packed 4 per uint32, K/4 uint32]
 //   [float32 scales at actScaleOffset, K/32 uint32]
 //
 // Design: local_size = 32×4, 4 output rows per WG
-//   Each warp of 32 threads processes one output row
-//   Each thread processes one full block per step (32 elements, 8 dp4a)
-//   subgroupAdd for warp reduction
 
 layout(local_size_x = 32, local_size_y = 4) in;
 
-layout(set = 0, binding = 0) readonly  buffer BufA { uint  A_data[]; };  // Q8_1 activation
-layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_data[]; };  // Q8_0 weight (interleaved)
-layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };       // output
+layout(set = 0, binding = 0) readonly  buffer BufA { uint    A_data[]; };  // Q8_1 activation
+layout(set = 0, binding = 1) readonly  buffer BufB { uint16_t B_data[]; }; // Q8_0 weight (compact)
+layout(set = 0, binding = 2) writeonly buffer BufC { float   C[]; };       // output
 
 layout(push_constant) uniform PushConstants {
     uint M;               // must be 1
@@ -44,22 +42,25 @@ void main() {
 
     if (n < N) {
         uint blocks_per_row = K >> 5u;
-        uint row_base = n * blocks_per_row * 9u;
+        uint row_base = n * blocks_per_row * 17u;  // 17 uint16 per block
 
         for (uint b = lane; b < blocks_per_row; b += 32u) {
-            uint block_base = row_base + b * 9u;
+            uint block_base = row_base + b * 17u;
 
-            float w_scale = unpackHalf2x16(B_data[block_base]).x;
+            // Scale: uint16[0] is FP16
+            float w_scale = unpackHalf2x16(uint(B_data[block_base])).x;
             float a_scale = uintBitsToFloat(A_data[actScaleOffset + b]);
 
             int32_t block_dot = int32_t(0);
             uint a_q_base = b << 3u;
 
+            // Quants: uint16[1..16] → pack pairs into uint32 for DP4a
             [[unroll]] for (uint w = 0u; w < 8u; w++) {
-                block_dot += dotPacked4x8EXT(
-                    int32_t(B_data[block_base + 1u + w]),
-                    int32_t(A_data[a_q_base + w])
-                );
+                int32_t w_packed = int32_t(pack32(i16vec2(
+                    B_data[block_base + 1u + w * 2u],
+                    B_data[block_base + 2u + w * 2u]
+                )));
+                block_dot += dotPacked4x8EXT(w_packed, int32_t(A_data[a_q_base + w]));
             }
 
             sum += float(block_dot) * w_scale * a_scale;
