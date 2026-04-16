@@ -1,0 +1,72 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused GeLU×Mul + Q8_1 Quantization (M-row / prefill batch).
+// Replaces [GeLUMul → barrier → QuantizeQ8_1Batch] with a single dispatch.
+//
+// Input:  Gate[M, N], Up[M, N] float32 (N = intermediate_size, multiple of 32)
+// Output: Q8_1 packed uint32, row stride = N/4 + N/32
+//
+// Pipeline per element (m, n):
+//   val = gelu(Gate[m,n]) * Up[m,n]
+//   block-quantize 32 consecutive n values into int8 with float32 scale.
+//
+// Dispatch: (N/32, M, 1) workgroups of 32 threads.
+// Each WG processes one 32-element Q8_1 block of row m.
+
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufGate { float Gate[]; }; // [M, N]
+layout(set = 0, binding = 1) readonly  buffer BufUp   { float Up[]; };   // [M, N]
+layout(set = 0, binding = 2) writeonly buffer BufOut  { uint  Out[]; };  // Q8_1 packed
+
+layout(push_constant) uniform PushConstants {
+    uint N;             // intermediate dim (multiple of 32)
+    uint scaleOffset;   // N/4: uint32 offset where scales begin within each row
+    uint M;             // number of rows
+};
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    if (row >= M) return;
+
+    uint lane = gl_LocalInvocationID.x; // 0..31
+    uint idx_in_row = blk * 32u + lane;
+    uint in_idx = row * N + idx_in_row;
+
+    float g = Gate[in_idx];
+    float u = Up[in_idx];
+
+    // GeLU tanh-approximation (matches gelumul.comp)
+    float x3 = g * g * g;
+    float inner = 0.7978845608 * (g + 0.044715 * x3);
+    float gelu_val = 0.5 * g * (1.0 + tanh(inner));
+    float val = gelu_val * u;
+
+    float block_max = subgroupMax(abs(val));
+    float inv_scale = (block_max > 0.0) ? 127.0 / block_max : 0.0;
+    float scale     = (block_max > 0.0) ? block_max / 127.0 : 0.0;
+
+    int q = clamp(int(round(val * inv_scale)), -128, 127);
+    uint byte_val = uint(q) & 0xFFu;
+
+    uint pack_base = lane & ~3u;
+    uint v0 = subgroupShuffle(byte_val, pack_base);
+    uint v1 = subgroupShuffle(byte_val, pack_base + 1u);
+    uint v2 = subgroupShuffle(byte_val, pack_base + 2u);
+    uint v3 = subgroupShuffle(byte_val, pack_base + 3u);
+    uint packed = v0 | (v1 << 8u) | (v2 << 16u) | (v3 << 24u);
+
+    uint row_stride = scaleOffset + (N >> 5u);
+    uint out_base = row * row_stride;
+
+    if ((lane & 3u) == 0u) {
+        Out[out_base + blk * 8u + (lane >> 2u)] = packed;
+    }
+    if (lane == 0u) {
+        Out[out_base + scaleOffset + blk] = floatBitsToUint(scale);
+    }
+}

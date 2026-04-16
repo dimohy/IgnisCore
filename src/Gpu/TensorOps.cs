@@ -1273,6 +1273,67 @@ public sealed unsafe class TensorOps : IDisposable
     }
 
     /// <summary>
+    /// Fused RmsNorm + Q8_1 Quantization for M-row batches (prefill).
+    /// Replaces separate RmsNorm + barrier + QuantizeQ8_1Batch with a single dispatch.
+    /// K must be a multiple of 32.
+    /// </summary>
+    public void RmsNormQuantizeQ8_1Batch(Buffer hidden, Buffer normWeight, Buffer output,
+        uint M, uint K, float eps, ulong hiddenSize, ulong normSize, ulong outputSize)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, hidden, hiddenSize),
+            (1, normWeight, normSize),
+            (2, output, outputSize),
+        ];
+
+        Span<uint> pc = stackalloc uint[4];
+        pc[0] = K;
+        pc[1] = K / 4;  // scaleOffset
+        pc[2] = M;
+        pc[3] = BitConverter.SingleToUInt32Bits(eps);
+
+        var pipeline = GetOrCreatePipeline("rmsnorm_quantize_q8_1_batch", 3, pushConstantSize: 16);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            // One workgroup per row; WG has 256 threads
+            DispatchCompute(pipeline, ds, pPC, 16, M, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Fused GeLU×Mul + Q8_1 Quantization for M-row batches (prefill).
+    /// Replaces separate GeLUMul + barrier + QuantizeQ8_1Batch with a single dispatch.
+    /// N must be a multiple of 32.
+    /// </summary>
+    public void GeLUMulQuantizeQ8_1Batch(Buffer gate, Buffer up, Buffer output,
+        uint M, uint N, ulong gateSize, ulong upSize, ulong outputSize)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, gate, gateSize),
+            (1, up, upSize),
+            (2, output, outputSize),
+        ];
+
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = N;
+        pc[1] = N / 4;  // scaleOffset
+        pc[2] = M;
+
+        var pipeline = GetOrCreatePipeline("gelumul_quantize_q8_1_batch", 3, pushConstantSize: 12);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            // (N/32, M) workgroups of 32 threads each (one WG per Q8_1 block per row)
+            DispatchCompute(pipeline, ds, pPC, 12, N / 32, M, 1);
+        }
+    }
+
+    /// <summary>
     /// Batch quantize float32 activations to Q8_1 format (M rows of K elements).
     /// Output layout per row: [K/4 uint32 packed quants][K/32 float32 scales].
     /// Total output size: M * (K/4 + K/32) * sizeof(uint32).

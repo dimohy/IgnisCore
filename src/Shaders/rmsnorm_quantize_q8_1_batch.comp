@@ -1,0 +1,99 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused RmsNorm + Q8_1 Quantization (M-row / prefill batch).
+// Replaces [RmsNorm → barrier → QuantizeQ8_1Batch] with a single dispatch.
+//
+// Pipeline per row m in [0, M):
+//   x[m,:]          = In[m, 0..K)
+//   rms_inv         = 1 / sqrt(mean(x^2) + eps)
+//   norm[m, k]      = x[m, k] * rms_inv * NormW[k]
+//   Out row layout  = [K/4 packed int8 quants][K/32 float32 scales] (Q8_1 packed uint32)
+//
+// Dispatch: (M, 1, 1) workgroups of 256 threads (one WG per row).
+// Each WG computes RMS over its own row then quantizes into K/32 blocks of 32 elements.
+//
+// Design notes:
+//   - K must be multiple of 32.
+//   - 256 threads (8 warps of 32) mirrors the decode shader; for K=2560 this is 10 iterations
+//     in phase 1 and 10/8 iterations in phase 2.
+//   - Row stride in uint32 for Out is (K/4 + K/32) = scaleOffset + K/32.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn    { float In[]; };    // [M, K]
+layout(set = 0, binding = 1) readonly  buffer BufNorm  { float NormW[]; }; // [K]
+layout(set = 0, binding = 2) writeonly buffer BufOut   { uint  Out[]; };   // Q8_1 packed, M rows
+
+layout(push_constant) uniform PushConstants {
+    uint K;             // hidden dim (multiple of 32)
+    uint scaleOffset;   // K/4: uint32 offset within each row where scales begin
+    uint M;             // number of rows (seqLen)
+    float eps;          // RmsNorm epsilon
+};
+
+shared float s_rms_inv;
+shared float s_warp_sums[8];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= M) return;
+
+    uint tid = gl_LocalInvocationID.x;   // 0..255
+    uint warp_id = tid >> 5u;            // 0..7
+    uint lane = tid & 31u;               // 0..31
+
+    uint in_base = row * K;
+    uint row_stride = scaleOffset + (K >> 5u); // uint32 per row in Out
+    uint out_base = row * row_stride;
+
+    // === Phase 1: Compute RMS inverse across this row ===
+    float partial_sq = 0.0;
+    for (uint i = tid; i < K; i += 256u) {
+        float x = In[in_base + i];
+        partial_sq += x * x;
+    }
+    float warp_sum = subgroupAdd(partial_sq);
+    if (lane == 0u) s_warp_sums[warp_id] = warp_sum;
+    barrier();
+
+    float sum_sq = 0.0;
+    if (tid < 8u) sum_sq = s_warp_sums[tid];
+    if (warp_id == 0u) {
+        sum_sq = subgroupAdd(sum_sq);
+        if (lane == 0u) s_rms_inv = inversesqrt(sum_sq / float(K) + eps);
+    }
+    barrier();
+    float rms_inv = s_rms_inv;
+
+    // === Phase 2: Per-block normalize + quantize ===
+    uint num_blocks = K >> 5u;
+    for (uint blk = warp_id; blk < num_blocks; blk += 8u) {
+        uint idx = blk * 32u + lane;
+
+        float norm_val = In[in_base + idx] * rms_inv * NormW[idx];
+
+        float block_max = subgroupMax(abs(norm_val));
+        float inv_scale = (block_max > 0.0) ? 127.0 / block_max : 0.0;
+        float scale     = (block_max > 0.0) ? block_max / 127.0 : 0.0;
+
+        int q = clamp(int(round(norm_val * inv_scale)), -128, 127);
+        uint byte_val = uint(q) & 0xFFu;
+
+        uint pack_base = lane & ~3u;
+        uint v0 = subgroupShuffle(byte_val, pack_base);
+        uint v1 = subgroupShuffle(byte_val, pack_base + 1u);
+        uint v2 = subgroupShuffle(byte_val, pack_base + 2u);
+        uint v3 = subgroupShuffle(byte_val, pack_base + 3u);
+        uint packed = v0 | (v1 << 8u) | (v2 << 16u) | (v3 << 24u);
+
+        if ((lane & 3u) == 0u) {
+            Out[out_base + blk * 8u + (lane >> 2u)] = packed;
+        }
+        if (lane == 0u) {
+            Out[out_base + scaleOffset + blk] = floatBitsToUint(scale);
+        }
+    }
+}

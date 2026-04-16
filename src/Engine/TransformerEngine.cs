@@ -176,7 +176,9 @@ public sealed unsafe class TransformerEngine : IDisposable
 
         // Enable descriptor set caching for decode (seqLen=1): buffers are static across tokens
         bool isDecode = seqLen == 1;
-        if (isDecode && !_ops.DescriptorCacheEnabled)
+        // NOTE: descriptor cache disabled due to correctness bug (logits get stuck).
+        // TODO(perf): investigate and re-enable.
+        if (false && isDecode && !_ops.DescriptorCacheEnabled)
             _ops.DescriptorCacheEnabled = true;
         else if (!isDecode && _ops.DescriptorCacheEnabled)
         {
@@ -412,12 +414,33 @@ public sealed unsafe class TransformerEngine : IDisposable
             var embedTableLogits = _weights.GetTensor(embedName);
             if (_q8_0Embedding)
             {
-                // Quantize last hidden state for dotPacked4x8EXT LM head
-                QuantizeActivation(_scratch.LastHidden, hiddenSize, lastHiddenBytes);
-                _ops.InsertBarrier();
-                _ops.GemmQ8_0Q8_1(_scratch.ActQ8_1, embedTableLogits.Buffer, _scratch.LogitsBuf,
-                    (uint)_config.VocabSize, hiddenSize,
-                    _scratch.ActQ8_1Size, embedTableLogits.ByteSize, logitsBytes);
+                // DEBUG: dump LastHidden right before LM head
+                if (Environment.GetEnvironmentVariable("IGNIS_DUMP_LAST_HIDDEN") == "1")
+                {
+                    _ops.EndBatch();
+                    var lh = _buf.DebugReadDeviceBuffer(_scratch.LastHidden, (int)hiddenSize);
+                    float sumSq = 0; for (int i = 0; i < lh.Length; i++) sumSq += lh[i] * lh[i];
+                    Console.Error.WriteLine($"  [LAST_HIDDEN] seqLen={seqLen} rms={MathF.Sqrt(sumSq / hiddenSize):G5} h[0..7]=[{lh[0]:G4},{lh[1]:G4},{lh[2]:G4},{lh[3]:G4},{lh[4]:G4},{lh[5]:G4},{lh[6]:G4},{lh[7]:G4}]");
+                    _ops.BeginBatch();
+                }
+
+                // DEBUG: bypass LM head Q8_1 quantization path
+                if (Environment.GetEnvironmentVariable("IGNIS_LM_HEAD_FP32") == "1")
+                {
+                    // Use Q8_0 × FP32 path (gemm_q8_0_mv) instead of Q8_0 × Q8_1
+                    _ops.GemmQ8_0(_scratch.LastHidden, embedTableLogits.Buffer, _scratch.LogitsBuf,
+                        1, (uint)_config.VocabSize, hiddenSize,
+                        lastHiddenBytes, embedTableLogits.ByteSize, logitsBytes);
+                }
+                else
+                {
+                    // Quantize last hidden state for dotPacked4x8EXT LM head
+                    QuantizeActivation(_scratch.LastHidden, hiddenSize, lastHiddenBytes);
+                    _ops.InsertBarrier();
+                    _ops.GemmQ8_0Q8_1(_scratch.ActQ8_1, embedTableLogits.Buffer, _scratch.LogitsBuf,
+                        (uint)_config.VocabSize, hiddenSize,
+                        _scratch.ActQ8_1Size, embedTableLogits.ByteSize, logitsBytes);
+                }
             }
             else if (_bf16Embedding)
             {
@@ -758,9 +781,11 @@ public sealed unsafe class TransformerEngine : IDisposable
         // Fused RmsNorm+Q8_1: single WG of 256 threads for decode (seqLen=1).
         // Eliminates 1 dispatch + 1 barrier per invocation (2x: attn + MLP).
         bool fuseNormQuantize = useQ8_1Mv;
+        // Prefill: fused RmsNorm + Q8_1 batch (M-row) — same savings as decode
+        bool fuseNormQuantizePrefill = usePrefillMmq && Environment.GetEnvironmentVariable("IGNIS_DISABLE_PREFILL_FUSION") != "1";
 
         _ops.InsertBarrier(); // B1: HiddenA from previous layer
-        if (!fuseAttnNorm && !fuseNormQuantize)
+        if (!fuseAttnNorm && !fuseNormQuantize && !fuseNormQuantizePrefill)
         {
             _ops.RmsNorm(_scratch.HiddenA, inputNorm.Buffer, _scratch.NormOut,
                 seqLen, hiddenSize, _config.RmsNormEps,
@@ -839,14 +864,26 @@ public sealed unsafe class TransformerEngine : IDisposable
             }
             else if (usePrefillMmq)
             {
-                // Prefill: quantize NormOut to Q8_1 once, reuse for Q/K/V projections
+                // Prefill: fused RmsNorm + batch Q8_1 quantize into ActQ8_1 in a single dispatch.
+                // Saves 1 dispatch + 1 barrier (no separate RmsNorm + QuantizeQ8_1Batch).
                 ulong actQ8_1Bytes = (ulong)seqLen * (hiddenSize / 4 + hiddenSize / 32) * sizeof(uint);
-                _ops.QuantizeQ8_1Batch(_scratch.NormOut, _scratch.ActQ8_1, seqLen, hiddenSize,
-                    hiddenBytes, actQ8_1Bytes);
+                _ops.RmsNormQuantizeQ8_1Batch(_scratch.HiddenA, inputNorm.Buffer, _scratch.ActQ8_1,
+                    seqLen, hiddenSize, _config.RmsNormEps,
+                    hiddenBytes, inputNorm.ByteSize, actQ8_1Bytes);
                 _ops.InsertBarrier();
                 var qw = _weights.GetTensor($"{prefix}.self_attn.q_proj.weight");
                 _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, qw.Buffer, _scratch.QBuf, seqLen, qDim, hiddenSize,
                     actQ8_1Bytes, qw.ByteSize, qBytes);
+
+                // DEBUG: read QBuf right after GEMM to catch Q-specific bug
+                if (layer == DebugReadbackLayer && Environment.GetEnvironmentVariable("IGNIS_DUMP_Q_POSTGEMM") is "1")
+                {
+                    _ops.EndBatch();
+                    var qPost = _buf.DebugReadDeviceBuffer(_scratch.QBuf, (int)(seqLen * qDim));
+                    Console.WriteLine($"  [DBG L{layer}] Q POST-GEMM seqLen={seqLen} qDim={qDim} first8=[{qPost[0]:G5},{qPost[1]:G5},{qPost[2]:G5},{qPost[3]:G5},{qPost[4]:G5},{qPost[5]:G5},{qPost[6]:G5},{qPost[7]:G5}]");
+                    Console.WriteLine($"  [DBG L{layer}] Q POST-GEMM stats: min={qPost.Min():G5} max={qPost.Max():G5} rms={MathF.Sqrt(qPost.Select(x => x * x).Average()):G5}");
+                    _ops.BeginBatch();
+                }
             }
             else
             {
@@ -1194,6 +1231,20 @@ public sealed unsafe class TransformerEngine : IDisposable
             // End batch to flush GPU work, then read back
             _ops.EndBatch();
 
+            // Dump q_norm weight for this layer
+            var qNormT = _weights.GetTensor($"{prefix}.self_attn.q_norm.weight");
+            var qNormData = _buf.DebugReadDeviceBuffer(qNormT.Buffer, (int)(qNormT.ByteSize / 4));
+            Console.WriteLine($"  [DBG L{layer}] q_norm.weight[0..7]: [{qNormData[0]:G5}, {qNormData[1]:G5}, {qNormData[2]:G5}, {qNormData[3]:G5}, {qNormData[4]:G5}, {qNormData[5]:G5}, {qNormData[6]:G5}, {qNormData[7]:G5}] count={qNormData.Length}");
+            Console.WriteLine($"  [DBG L{layer}] q_norm stats: min={qNormData.Min():G5}, max={qNormData.Max():G5}, mean={qNormData.Average():G5}");
+            var kNormT = _weights.GetTensor($"{prefix}.self_attn.k_norm.weight");
+            var kNormData = _buf.DebugReadDeviceBuffer(kNormT.Buffer, (int)(kNormT.ByteSize / 4));
+            Console.WriteLine($"  [DBG L{layer}] k_norm.weight[0..7]: [{kNormData[0]:G5}, {kNormData[1]:G5}, {kNormData[2]:G5}, {kNormData[3]:G5}, {kNormData[4]:G5}, {kNormData[5]:G5}, {kNormData[6]:G5}, {kNormData[7]:G5}] count={kNormData.Length}");
+            Console.WriteLine($"  [DBG L{layer}] k_norm stats: min={kNormData.Min():G5}, max={kNormData.Max():G5}, mean={kNormData.Average():G5}");
+            var attnNormT = _weights.GetTensor($"{prefix}.input_layernorm.weight");
+            var attnNormData = _buf.DebugReadDeviceBuffer(attnNormT.Buffer, (int)(attnNormT.ByteSize / 4));
+            Console.WriteLine($"  [DBG L{layer}] attn_norm.weight[0..7]: [{attnNormData[0]:G5}, {attnNormData[1]:G5}, {attnNormData[2]:G5}, {attnNormData[3]:G5}, {attnNormData[4]:G5}, {attnNormData[5]:G5}, {attnNormData[6]:G5}, {attnNormData[7]:G5}] count={attnNormData.Length}");
+            Console.WriteLine($"  [DBG L{layer}] attn_norm stats: min={attnNormData.Min():G5}, max={attnNormData.Max():G5}, mean={attnNormData.Average():G5}");
+
             // Read Q (first head, first position)
             var qData = _buf.DebugReadDeviceBuffer(_scratch.QBuf, (int)(qDim2 * seqLen));
             Console.WriteLine($"  [DBG L{layer}] Q[0,0..4]: [{qData[0]:G5}, {qData[1]:G5}, {qData[2]:G5}, {qData[3]:G5}]");
@@ -1244,7 +1295,7 @@ public sealed unsafe class TransformerEngine : IDisposable
         bool fuseMlpQ8_0 = false;
 
         _ops.InsertBarrier(); // B9: HiddenA from post-attention norm
-        if (!fuseMlpNorm && !fuseNormQuantize)
+        if (!fuseMlpNorm && !fuseNormQuantize && !fuseNormQuantizePrefill)
         {
             _ops.RmsNorm(_scratch.HiddenA, preFFNorm.Buffer, _scratch.NormOut,
                 seqLen, hiddenSize, _config.RmsNormEps,
@@ -1304,10 +1355,12 @@ public sealed unsafe class TransformerEngine : IDisposable
             }
             else if (usePrefillMmq)
             {
-                // Prefill: quantize NormOut once, reuse for gate/up projections
+                // Prefill: fused RmsNorm + batch Q8_1 quantize (pre-FF norm).
+                // Saves 1 dispatch + 1 barrier vs separate RmsNorm + QuantizeQ8_1Batch.
                 ulong actQ8_1Bytes = (ulong)seqLen * (hiddenSize / 4 + hiddenSize / 32) * sizeof(uint);
-                _ops.QuantizeQ8_1Batch(_scratch.NormOut, _scratch.ActQ8_1, seqLen, hiddenSize,
-                    hiddenBytes, actQ8_1Bytes);
+                _ops.RmsNormQuantizeQ8_1Batch(_scratch.HiddenA, preFFNorm.Buffer, _scratch.ActQ8_1,
+                    seqLen, hiddenSize, _config.RmsNormEps,
+                    hiddenBytes, preFFNorm.ByteSize, actQ8_1Bytes);
                 _ops.InsertBarrier();
                 var gw = _weights.GetTensor($"{prefix}.mlp.gate_proj.weight");
                 _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, gw.Buffer, _scratch.GateBuf, seqLen, interSize, hiddenSize,
@@ -1337,6 +1390,19 @@ public sealed unsafe class TransformerEngine : IDisposable
             LinearProjectionQ8_1($"{prefix}.mlp.down_proj", _scratch.ProjOut,
                 hiddenSize, interSize, hiddenBytes);
         }
+        else if (usePrefillMmq)
+        {
+            // Prefill: fused GeLU×Mul + Q8_1 batch quantize (M-row) → ActQ8_1 in one dispatch.
+            // Saves 1 dispatch + 1 barrier vs GeLUMul + QuantizeQ8_1Batch.
+            ulong actQ8_1DownBytes = (ulong)seqLen * (interSize / 4 + interSize / 32) * sizeof(uint);
+            _ops.GeLUMulQuantizeQ8_1Batch(_scratch.GateBuf, _scratch.UpBuf, _scratch.ActQ8_1,
+                seqLen, interSize, interBytes, interBytes, actQ8_1DownBytes);
+            _ops.InsertBarrier();
+            var dw = _weights.GetTensor($"{prefix}.mlp.down_proj.weight");
+            _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, dw.Buffer, _scratch.ProjOut,
+                seqLen, hiddenSize, interSize,
+                actQ8_1DownBytes, dw.ByteSize, hiddenBytes);
+        }
         else
         {
             _ops.GeLUMul(_scratch.GateBuf, _scratch.UpBuf, _scratch.GateBuf,
@@ -1347,14 +1413,14 @@ public sealed unsafe class TransformerEngine : IDisposable
                 seqLen, hiddenSize, interSize, interBytes, hiddenBytes);
         }
 
-        // ─── Post-Feedforward Norm + Residual + Layer Scalar (fused) ───
+        // ─── Post-Feedforward Norm + Residual (fused, NO layer_scalar — applied at end per llama.cpp gemma4-iswa) ───
         float layerScalar = _layerScalars[layer];
         _ops.InsertBarrier(); // B13: ProjOut from down projection
         var postFFNorm = _weights.GetTensor($"{prefix}.post_feedforward_layernorm.weight");
         _ops.RmsNormResidual(_scratch.ProjOut, postFFNorm.Buffer, _scratch.HiddenA, _scratch.HiddenB,
             seqLen, hiddenSize, _config.RmsNormEps,
             hiddenBytes, postFFNorm.ByteSize, hiddenBytes, hiddenBytes,
-            layerScalar); // fold layer_scalar into fused op: output = scalar * (residual + norm(x))
+            1.0f); // layer_scalar applied as final step after per_layer_input
         SwapHidden();  // HiddenA = hidden state after MLP
         }
 
@@ -1388,12 +1454,21 @@ public sealed unsafe class TransformerEngine : IDisposable
             LinearProjection($"{prefix}.per_layer_projection", _scratch.PerLayerGateOut, _scratch.ProjOut,
                 seqLen, hiddenSize, plDim, plBytes, hiddenBytes);
 
-            // post_per_layer_input_norm + Residual add + layer_scalar (fused)
+            // post_per_layer_input_norm + Residual add (no layer_scalar — applied after)
             _ops.InsertBarrier(); // B17: ProjOut from per-layer projection
             var postPLNorm = _weights.GetTensor($"{prefix}.post_per_layer_input_norm.weight");
             _ops.RmsNormResidual(_scratch.ProjOut, postPLNorm.Buffer, _scratch.HiddenA, _scratch.HiddenB,
                 seqLen, hiddenSize, _config.RmsNormEps,
                 hiddenBytes, postPLNorm.ByteSize, hiddenBytes, hiddenBytes);
+            SwapHidden();
+        }
+
+        // ─── Final layer_scalar (out_scale) — applied at END per llama.cpp gemma4-iswa line 227-229 ───
+        float layerScalarFinal = _layerScalars[layer];
+        if (layerScalarFinal != 1.0f)
+        {
+            _ops.InsertBarrier();
+            _ops.Scale(_scratch.HiddenA, _scratch.HiddenB, seqLen * hiddenSize, layerScalarFinal, hiddenBytes);
             SwapHidden();
         }
     }
