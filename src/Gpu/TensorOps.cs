@@ -1273,6 +1273,75 @@ public sealed unsafe class TensorOps : IDisposable
     }
 
     /// <summary>
+    /// Batch quantize float32 activations to Q8_1 format (M rows of K elements).
+    /// Output layout per row: [K/4 uint32 packed quants][K/32 float32 scales].
+    /// Total output size: M * (K/4 + K/32) * sizeof(uint32).
+    /// </summary>
+    public void QuantizeQ8_1Batch(Buffer input, Buffer output, uint M, uint K,
+        ulong inputSize, ulong outputSize)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, output, outputSize),
+        ];
+
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = K;
+        pc[1] = K / 4;  // scaleOffset per row
+        pc[2] = M;
+
+        var pipeline = GetOrCreatePipeline("quantize_q8_1_batch", 2, pushConstantSize: 12);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            // M * K/32 workgroups (one per 32-element block across all rows)
+            DispatchCompute(pipeline, ds, pPC, 12, M * (K / 32), 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Q8_0 × Q8_1 Tiled GEMM for prefill (M>1) using hardware DP4a.
+    /// Activation A must be pre-quantized to Q8_1 via QuantizeQ8_1Batch.
+    /// C[M, N] = A_q8_1[M, K] × B_q8_0[N, K]^T
+    /// </summary>
+    public void GemmQ8_0Mmq(Buffer actQ8_1, Buffer bQ8_0, Buffer c, uint M, uint N, uint K,
+        ulong actQ8_1Size, ulong sizeBQ8_0, ulong sizeC)
+    {
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, actQ8_1, actQ8_1Size),
+            (1, bQ8_0, sizeBQ8_0),
+            (2, c, sizeC),
+        ];
+
+        Span<uint> pc = stackalloc uint[4];
+        pc[0] = M;
+        pc[1] = N;
+        pc[2] = K;
+        pc[3] = K / 4;  // actScaleOffset
+
+        var pipeline = GetOrCreatePipeline(
+            M > 32 ? "gemm_q8_0_mmq_l" : "gemm_q8_0_mmq", 3, pushConstantSize: 16);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            if (M > 32)
+            {
+                // Large tile: BM=64, BN=64
+                DispatchCompute(pipeline, ds, pPC, 16, (N + 63) / 64, (M + 63) / 64, 1);
+            }
+            else
+            {
+                // Small tile: BM=32, BN=32
+                DispatchCompute(pipeline, ds, pPC, 16, (N + 31) / 32, (M + 31) / 32, 1);
+            }
+        }
+    }
+
+    /// <summary>
     /// Embedding lookup with Q8_0 table (interleaved padded blocks on GPU).
     /// output[i*dim+j] = dequant_q8_0(table[token_ids[i], j])
     /// </summary>

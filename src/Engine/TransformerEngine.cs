@@ -751,6 +751,10 @@ public sealed unsafe class TransformerEngine : IDisposable
         // Q8_1 MV path: quantize activation once, reuse for multiple Q8_0 GEMVs via dotPacked4x8EXT
         bool useQ8_1Mv = _q8_0Embedding && seqLen == 1 && !DebugForceSlowDecode;
 
+        // Prefill MMQ path: quantize once, reuse for Q/K/V (and gate/up) projections
+        // Saves 3 quantize dispatches + 3 barriers per layer vs per-projection quantize
+        bool usePrefillMmq = _q8_0Embedding && seqLen > 1;
+
         // Fused RmsNorm+Q8_1: single WG of 256 threads for decode (seqLen=1).
         // Eliminates 1 dispatch + 1 barrier per invocation (2x: attn + MLP).
         bool fuseNormQuantize = useQ8_1Mv;
@@ -833,6 +837,17 @@ public sealed unsafe class TransformerEngine : IDisposable
                 LinearProjectionQ8_1($"{prefix}.self_attn.q_proj", _scratch.QBuf,
                     qDim, hiddenSize, qBytes);
             }
+            else if (usePrefillMmq)
+            {
+                // Prefill: quantize NormOut to Q8_1 once, reuse for Q/K/V projections
+                ulong actQ8_1Bytes = (ulong)seqLen * (hiddenSize / 4 + hiddenSize / 32) * sizeof(uint);
+                _ops.QuantizeQ8_1Batch(_scratch.NormOut, _scratch.ActQ8_1, seqLen, hiddenSize,
+                    hiddenBytes, actQ8_1Bytes);
+                _ops.InsertBarrier();
+                var qw = _weights.GetTensor($"{prefix}.self_attn.q_proj.weight");
+                _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, qw.Buffer, _scratch.QBuf, seqLen, qDim, hiddenSize,
+                    actQ8_1Bytes, qw.ByteSize, qBytes);
+            }
             else
             {
                 LinearProjection($"{prefix}.self_attn.q_proj", _scratch.NormOut, _scratch.QBuf,
@@ -895,6 +910,17 @@ public sealed unsafe class TransformerEngine : IDisposable
                         kvDim, hiddenSize, kvBytes);
                     LinearProjectionQ8_1($"{prefix}.self_attn.v_proj", _scratch.VBuf,
                         kvDim, hiddenSize, kvBytes);
+                }
+                else if (usePrefillMmq)
+                {
+                    // Reuse ActQ8_1 from Q quantization (NormOut unchanged, no re-quantize needed)
+                    ulong actQ8_1Bytes = (ulong)seqLen * (hiddenSize / 4 + hiddenSize / 32) * sizeof(uint);
+                    var kw = _weights.GetTensor($"{prefix}.self_attn.k_proj.weight");
+                    _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, kw.Buffer, _scratch.KBuf, seqLen, kvDim, hiddenSize,
+                        actQ8_1Bytes, kw.ByteSize, kvBytes);
+                    var vw = _weights.GetTensor($"{prefix}.self_attn.v_proj.weight");
+                    _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, vw.Buffer, _scratch.VBuf, seqLen, kvDim, hiddenSize,
+                        actQ8_1Bytes, vw.ByteSize, kvBytes);
                 }
                 else
                 {
@@ -1276,6 +1302,20 @@ public sealed unsafe class TransformerEngine : IDisposable
                 LinearProjectionQ8_1($"{prefix}.mlp.up_proj", _scratch.UpBuf,
                     interSize, hiddenSize, interBytes);
             }
+            else if (usePrefillMmq)
+            {
+                // Prefill: quantize NormOut once, reuse for gate/up projections
+                ulong actQ8_1Bytes = (ulong)seqLen * (hiddenSize / 4 + hiddenSize / 32) * sizeof(uint);
+                _ops.QuantizeQ8_1Batch(_scratch.NormOut, _scratch.ActQ8_1, seqLen, hiddenSize,
+                    hiddenBytes, actQ8_1Bytes);
+                _ops.InsertBarrier();
+                var gw = _weights.GetTensor($"{prefix}.mlp.gate_proj.weight");
+                _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, gw.Buffer, _scratch.GateBuf, seqLen, interSize, hiddenSize,
+                    actQ8_1Bytes, gw.ByteSize, interBytes);
+                var uw = _weights.GetTensor($"{prefix}.mlp.up_proj.weight");
+                _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, uw.Buffer, _scratch.UpBuf, seqLen, interSize, hiddenSize,
+                    actQ8_1Bytes, uw.ByteSize, interBytes);
+            }
             else
             {
                 LinearProjection($"{prefix}.mlp.gate_proj", _scratch.NormOut, _scratch.GateBuf,
@@ -1447,8 +1487,22 @@ public sealed unsafe class TransformerEngine : IDisposable
         {
             var w = _weights.GetTensor($"{weightPrefix}.weight");
             if (w.IsQ8_0)
-                _ops.GemmQ8_0(input, w.Buffer, output,
-                    M, N, K, inputBytes, w.ByteSize, outputBytes);
+            {
+                if (M > 1)
+                {
+                    // Prefill MMQ path: batch quantize activations to Q8_1, then tiled DP4a GEMM
+                    ulong actQ8_1Bytes = (ulong)M * (K / 4 + K / 32) * sizeof(uint);
+                    _ops.QuantizeQ8_1Batch(input, _scratch.ActQ8_1, M, K, inputBytes, actQ8_1Bytes);
+                    _ops.InsertBarrier();
+                    _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, w.Buffer, output, M, N, K,
+                        actQ8_1Bytes, w.ByteSize, outputBytes);
+                }
+                else
+                {
+                    _ops.GemmQ8_0(input, w.Buffer, output,
+                        M, N, K, inputBytes, w.ByteSize, outputBytes);
+                }
+            }
             else if (w.IsBF16)
                 _ops.GemmTransBBF16(input, w.Buffer, output,
                     M, N, K, inputBytes, w.ByteSize, outputBytes);
@@ -1567,11 +1621,12 @@ public sealed unsafe class TransformerEngine : IDisposable
             (s.PerLayerGateOut, s.PerLayerGateOutMem) = _buf.CreateDeviceBuffer(perLayerSliceBytes);
         }
 
-        // Q8_1 activation scratch buffer for dotPacked4x8EXT GEMV path
+        // Q8_1 activation scratch buffer for DP4a decode (M=1) AND prefill MMQ (M>1)
         // Max activation size = max(hidden_size, intermediate_size)
         uint maxActDim = Math.Max(hidden, interSize);
-        // Q8_1 layout: K/4 uint32 (quants) + K/32 float32 (scales) = K*1.125 bytes
-        s.ActQ8_1Size = (ulong)(maxActDim / 4 + maxActDim / 32) * sizeof(uint);
+        // Q8_1 layout per row: K/4 uint32 (quants) + K/32 float32 (scales)
+        // Allocate for maxSeq rows to support prefill batch quantization
+        s.ActQ8_1Size = (ulong)maxSeq * (maxActDim / 4 + maxActDim / 32) * sizeof(uint);
         (s.ActQ8_1, s.ActQ8_1Mem) = _buf.CreateDeviceBuffer(s.ActQ8_1Size);
 
         // For layer scalar CPU download

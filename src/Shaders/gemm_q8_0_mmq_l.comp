@@ -1,0 +1,154 @@
+#version 450
+
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Q8_0 × Q8_1 Tiled GEMM for Prefill (M>1, large tile) using hardware DP4a
+//
+// C[m, n] = sum_k( A_q8_1[m, k] · B_q8_0[n, k] )
+//
+// Weight B: compact Q8_0 blocks (17 × uint16 = 34 bytes each)
+//   uint16[0]: FP16 scale (d)
+//   uint16[1..16]: 32 int8 quants packed as 16 × uint16
+//
+// Activation A: Q8_1 format (from quantize_q8_1 shader)
+//   Layout per row: [K/4 uint32 packed quants][K/32 float32 scales]
+//   Total per row: K/4 + K/32 = 9*K/32 uint32
+//
+// Design: BM=64, BN=64, BK=32, BK_STEP=4
+//   256 threads, TM=4, TN=4 -> 16 outputs/thread -> 64x64=4096 outputs
+//   K-loop processes 4 blocks per iteration (128 elements), reducing barriers 4x
+//   Shared memory: BK_STEP * (BM + BN) blocks = 512 × 36 bytes = 18432 bytes
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA { uint     A_data[]; };  // Q8_1 activations
+layout(set = 0, binding = 1) readonly  buffer BufB { uint16_t B_data[]; };  // Q8_0 weights
+layout(set = 0, binding = 2) writeonly buffer BufC { float    C[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;               // activation rows (seqLen)
+    uint N;               // weight rows (output dim)
+    uint K;               // inner dim (multiple of 32)
+    uint actScaleOffset;  // K/4: uint32 offset where scales begin within each row
+};
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK_STEP = 4u;
+
+// Shared memory: BK_STEP blocks cached per tile dimension
+struct BlockQ8 {
+    int32_t qs[8];   // 32 int8 packed as 8 x int32
+    float   scale;
+};
+
+shared BlockQ8 sa[BK_STEP * BM];  // activation blocks
+shared BlockQ8 sb[BK_STEP * BN];  // weight blocks
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;  // 0..255
+    uint tile_n = gl_WorkGroupID.x;
+    uint tile_m = gl_WorkGroupID.y;
+
+    uint blocks_per_row = K >> 5u;
+    // Q8_1 row stride in uint32: K/4 packed quants + K/32 scales
+    uint q8_1_row_stride = actScaleOffset + blocks_per_row;
+
+    // Thread -> output mapping: TM=4, TN=4
+    uint tr = tid >> 4u;     // 0..15
+    uint tc = tid & 15u;     // 0..15
+
+    // Accumulators (TM=4, TN=4 = 16 values)
+    float acc[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+
+    // K-loop: process BK_STEP blocks per iteration (reduces barriers 4x)
+    for (uint bk = 0u; bk < blocks_per_row; bk += BK_STEP) {
+
+        // Cooperative load: 256 threads load BK_STEP * 64 = 256 blocks
+        // Each thread loads 1 block for B and 1 block for A
+
+        // Load B (Q8_0 weights) into shared memory
+        {
+            uint ks = tid >> 6u;       // 0..3 (K sub-step)
+            uint bn = tid & 63u;       // 0..63 (N block within tile)
+            uint shmem_idx = ks * BN + bn;
+            uint actual_bk = bk + ks;
+            uint n_row = tile_n * BN + bn;
+
+            if (n_row < N && actual_bk < blocks_per_row) {
+                uint bb = (n_row * blocks_per_row + actual_bk) * 17u;
+                sb[shmem_idx].scale = unpackHalf2x16(uint(B_data[bb])).x;
+                [[unroll]] for (uint q = 0u; q < 8u; q++) {
+                    sb[shmem_idx].qs[q] = int32_t(pack32(i16vec2(
+                        B_data[bb + 1u + q * 2u],
+                        B_data[bb + 2u + q * 2u]
+                    )));
+                }
+            } else {
+                sb[shmem_idx].scale = 0.0;
+                [[unroll]] for (uint q = 0u; q < 8u; q++) sb[shmem_idx].qs[q] = 0;
+            }
+        }
+
+        // Load A (Q8_1 activations) into shared memory
+        {
+            uint ks = tid >> 6u;       // 0..3 (K sub-step)
+            uint bm = tid & 63u;       // 0..63 (M block within tile)
+            uint shmem_idx = ks * BM + bm;
+            uint actual_bk = bk + ks;
+            uint m_row = tile_m * BM + bm;
+
+            if (m_row < M && actual_bk < blocks_per_row) {
+                uint a_base = m_row * q8_1_row_stride;
+                uint a_q = a_base + (actual_bk << 3u);  // quant offset: actual_bk * 8
+                uint a_s = a_base + actScaleOffset + actual_bk;
+                sa[shmem_idx].scale = uintBitsToFloat(A_data[a_s]);
+                [[unroll]] for (uint q = 0u; q < 8u; q++) {
+                    sa[shmem_idx].qs[q] = int32_t(A_data[a_q + q]);
+                }
+            } else {
+                sa[shmem_idx].scale = 0.0;
+                [[unroll]] for (uint q = 0u; q < 8u; q++) sa[shmem_idx].qs[q] = 0;
+            }
+        }
+
+        barrier();
+
+        // Compute: iterate over BK_STEP sub-steps without barriers
+        [[unroll]] for (uint ks = 0u; ks < BK_STEP; ks++) {
+            uint a0 = ks * BM + (tr << 2u);
+            uint b0 = ks * BN + (tc << 2u);
+
+            [[unroll]] for (uint tn = 0u; tn < 4u; tn++) {
+                float bs = sb[b0 + tn].scale;
+                [[unroll]] for (uint tm = 0u; tm < 4u; tm++) {
+                    float as_ = sa[a0 + tm].scale;
+                    int32_t d = 0;
+                    [[unroll]] for (uint q = 0u; q < 8u; q++) {
+                        d += dotPacked4x8EXT(sa[a0 + tm].qs[q], sb[b0 + tn].qs[q]);
+                    }
+                    acc[tm * 4u + tn] += float(d) * as_ * bs;
+                }
+            }
+        }
+
+        barrier();
+    }
+
+    // Write results
+    uint m_base = tile_m * BM + (tr << 2u);
+    uint n_base = tile_n * BN + (tc << 2u);
+
+    [[unroll]] for (uint tm = 0u; tm < 4u; tm++) {
+        [[unroll]] for (uint tn = 0u; tn < 4u; tn++) {
+            if (m_base + tm < M && n_base + tn < N) {
+                C[(m_base + tm) * N + n_base + tn] = acc[tm * 4u + tn];
+            }
+        }
+    }
+}
+

@@ -1,0 +1,73 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Batch Quantize float32 to Q8_1 format for M rows (prefill activation quantization)
+//
+// Input: float[M * K] — M rows, each K elements
+// Output: uint32[M * rowStride] where rowStride = K/4 + K/32
+//   Per row: [K/4 uint32 packed int8 quants][K/32 float32 scales as uint32]
+//
+// Dispatch: (M * K/32) workgroups of 32 threads each
+
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn  { float In[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { uint  Out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint K;             // elements per row (multiple of 32)
+    uint scaleOffset;   // K/4: offset within each row where scales begin
+    uint M;             // number of rows
+};
+
+void main() {
+    uint global_block = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+
+    uint blocks_per_row = K >> 5u;  // K / 32
+    uint row = global_block / blocks_per_row;
+    uint block_in_row = global_block % blocks_per_row;
+
+    if (row >= M) return;
+
+    // Row stride in uint32: K/4 packed quants + K/32 scales
+    uint row_stride = scaleOffset + blocks_per_row;
+
+    // Input: float32 elements
+    uint in_idx = row * K + block_in_row * 32u + lane;
+    float val = In[in_idx];
+    float abs_val = abs(val);
+
+    // Find max absolute value across the 32-element block
+    float block_max = subgroupMax(abs_val);
+
+    // Compute scale
+    float inv_scale = (block_max > 0.0) ? 127.0 / block_max : 0.0;
+    float scale = (block_max > 0.0) ? block_max / 127.0 : 0.0;
+
+    // Quantize to int8
+    int q = clamp(int(round(val * inv_scale)), -128, 127);
+    uint byte_val = uint(q) & 0xFFu;
+
+    // Pack 4 int8 into one uint32 using subgroup shuffle
+    uint pack_base = lane & ~3u;
+    uint v0 = subgroupShuffle(byte_val, pack_base);
+    uint v1 = subgroupShuffle(byte_val, pack_base + 1u);
+    uint v2 = subgroupShuffle(byte_val, pack_base + 2u);
+    uint v3 = subgroupShuffle(byte_val, pack_base + 3u);
+    uint packed = v0 | (v1 << 8u) | (v2 << 16u) | (v3 << 24u);
+
+    uint out_base = row * row_stride;
+
+    // First lane in each group of 4 writes the packed uint32
+    if ((lane & 3u) == 0u) {
+        Out[out_base + block_in_row * 8u + (lane >> 2u)] = packed;
+    }
+
+    // Lane 0 writes the float32 scale
+    if (lane == 0u) {
+        Out[out_base + scaleOffset + block_in_row] = floatBitsToUint(scale);
+    }
+}
