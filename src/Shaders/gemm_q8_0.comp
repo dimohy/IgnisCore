@@ -1,11 +1,11 @@
 #version 450
 
-// Q8_0 tiled GEMM (prefill, M>1): C = A × B_q8_0^T — Split Layout v2
-// A: [M, K] float32,  B: [N, K] Q8_0 split layout,  C: [M, N] float32
+// Q8_0 tiled GEMM (prefill, M>1): C = A × B_q8_0^T — Interleaved Padded Blocks
+// A: [M, K] float32,  B: [N, K] Q8_0 interleaved,  C: [M, N] float32
 //
-// Split layout buffer:
-//   [scales: FP16 packed as uint16, ceil(totalBlocks/2) uint32]
-//   [quants: int8 packed 4 per uint32, totalElements/4 uint32]
+// Buffer layout: 9 × uint32 per padded block
+//   Word 0: FP16 scale (lower 16 bits)
+//   Words 1-8: 32 int8 quants packed as 8 × uint32
 //
 // Tiled with shared memory, TILE_SIZE = 16
 
@@ -19,25 +19,24 @@ layout(push_constant) uniform PushConstants {
     uint M;
     uint N;
     uint K;     // must be multiple of 32
-    uint quantOffset;  // uint32 offset where quant section starts
 };
 
 // Read a single dequantized element from Q8_0 weight matrix B[row, col]
 float readQ8_0(uint row, uint col) {
     uint blocks_per_row = K >> 5u;
     uint block_in_row = col >> 5u;
-    uint K4 = K >> 2u;
+    uint elem_in_block = col & 31u;
 
-    // Scale: FP16 at index (row * blocks_per_row + block_in_row)
-    uint s_abs = row * blocks_per_row + block_in_row;
-    uint s_word = s_abs >> 1u;
-    vec2 s_pair = unpackHalf2x16(B_data[s_word]);
-    float scale = ((s_abs & 1u) == 0u) ? s_pair.x : s_pair.y;
+    // Block base: 9 words per padded block
+    uint block_base = (row * blocks_per_row + block_in_row) * 9u;
 
-    // Quant: int8 at quant section offset
-    uint q_idx = quantOffset + row * K4 + (col >> 2u);
-    uint packed = B_data[q_idx];
-    uint byte_idx = col & 3u;
+    // Scale: FP16 from lower 16 bits of word 0
+    float scale = unpackHalf2x16(B_data[block_base]).x;
+
+    // Quant: int8 within words 1-8
+    uint word_idx = elem_in_block >> 2u;
+    uint byte_idx = elem_in_block & 3u;
+    uint packed = B_data[block_base + 1u + word_idx];
     int quant = bitfieldExtract(int(packed), int(byte_idx * 8u), 8);
 
     return scale * float(quant);

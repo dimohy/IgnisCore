@@ -214,11 +214,24 @@ public sealed unsafe class TransformerEngine : IDisposable
 
         if (_q8_0Embedding)
         {
-            // Q8_0 split layout GPU-side: embedding_q8_0 shader
+            // Q8_0 interleaved GPU-side: embedding_q8_0 shader
             var embedTable = _weights.GetTensor(embedName);
             _ops.EmbeddingQ8_0(embedTable.Buffer, _scratch.TokenIdBuf, _scratch.HiddenA,
                 seqLen, hiddenSize, embedTable.ByteSize, hiddenBytes,
-                embedTable.Q8_0QuantWordOffset, (uint)_config.VocabSize);
+                (uint)_config.VocabSize);
+
+            // DEBUG: dump embedding output before scale
+            if (Environment.GetEnvironmentVariable("IGNIS_DEBUG_EMBED") is "1")
+            {
+                _ops.EndBatch();
+                var emb = _buf.DebugReadDeviceBuffer(_scratch.HiddenA, (int)(seqLen * hiddenSize));
+                // Dump first token embedding (first 8 values)
+                Console.Error.Write("  [EMBED_GPU] token0:");
+                for (int di = 0; di < 8; di++) Console.Error.Write($" {emb[di]:G6}");
+                Console.Error.WriteLine();
+                _ops.BeginBatch();
+            }
+
             _ops.InsertBarrier();
             _ops.Scale(_scratch.HiddenA, _scratch.HiddenB, seqLen * hiddenSize, embedScale, hiddenBytes);
             SwapHidden();
@@ -392,8 +405,7 @@ public sealed unsafe class TransformerEngine : IDisposable
                 _ops.InsertBarrier();
                 _ops.GemmQ8_0Q8_1(_scratch.ActQ8_1, embedTableLogits.Buffer, _scratch.LogitsBuf,
                     (uint)_config.VocabSize, hiddenSize,
-                    _scratch.ActQ8_1Size, embedTableLogits.ByteSize, logitsBytes,
-                    embedTableLogits.Q8_0QuantWordOffset);
+                    _scratch.ActQ8_1Size, embedTableLogits.ByteSize, logitsBytes);
             }
             else if (_bf16Embedding)
             {
@@ -630,7 +642,7 @@ public sealed unsafe class TransformerEngine : IDisposable
     }
 
     /// <summary>
-    /// GPU Q8_0 per-layer embedding lookup: reads embed_tokens_per_layer (Q8_0 split layout) on GPU.
+    /// GPU Q8_0 per-layer embedding lookup: reads embed_tokens_per_layer (Q8_0 interleaved) on GPU.
     /// Q8_0→FP32 dequant via embedding_q8_0 shader.
     /// Must be called inside BeginBatch.
     /// </summary>
@@ -644,10 +656,10 @@ public sealed unsafe class TransformerEngine : IDisposable
         string plEmbedName = _tensorPrefix + "embed_tokens_per_layer.weight";
         var plTable = _weights.GetTensor(plEmbedName);
 
-        // Q8_0 split layout embedding lookup → FP32 output [seq, nLayers * plDim]
+        // Q8_0 interleaved embedding lookup → FP32 output [seq, nLayers * plDim]
         _ops.EmbeddingQ8_0(plTable.Buffer, _scratch.TokenIdBuf, _scratch.PerLayerEmbed,
             seqLen, (uint)totalPerLayerDim, plTable.ByteSize, perLayerBytes,
-            plTable.Q8_0QuantWordOffset, (uint)_config.VocabSize);
+            (uint)_config.VocabSize);
 
         // Scale by sqrt(perLayerDim)
         float perLayerEmbedScale = MathF.Sqrt(_perLayerDim);
@@ -772,18 +784,18 @@ public sealed unsafe class TransformerEngine : IDisposable
             var qw = _weights.GetTensor($"{prefix}.self_attn.q_proj.weight");
             _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, inputNorm.Buffer, qw.Buffer, _scratch.QBuf,
                 qDim, hiddenSize, _config.RmsNormEps,
-                hiddenBytes, inputNorm.ByteSize, qw.ByteSize, qBytes, qw.Q8_0QuantWordOffset);
+                hiddenBytes, inputNorm.ByteSize, qw.ByteSize, qBytes);
 
             if (!isKvShared)
             {
                 var kw = _weights.GetTensor($"{prefix}.self_attn.k_proj.weight");
                 _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, inputNorm.Buffer, kw.Buffer, _scratch.KBuf,
                     kvDim, hiddenSize, _config.RmsNormEps,
-                    hiddenBytes, inputNorm.ByteSize, kw.ByteSize, kvBytes, kw.Q8_0QuantWordOffset);
+                    hiddenBytes, inputNorm.ByteSize, kw.ByteSize, kvBytes);
                 var vw = _weights.GetTensor($"{prefix}.self_attn.v_proj.weight");
                 _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, inputNorm.Buffer, vw.Buffer, _scratch.VBuf,
                     kvDim, hiddenSize, _config.RmsNormEps,
-                    hiddenBytes, inputNorm.ByteSize, vw.ByteSize, kvBytes, vw.Q8_0QuantWordOffset);
+                    hiddenBytes, inputNorm.ByteSize, vw.ByteSize, kvBytes);
             }
         }
         else
@@ -1222,11 +1234,11 @@ public sealed unsafe class TransformerEngine : IDisposable
             var gw = _weights.GetTensor($"{prefix}.mlp.gate_proj.weight");
             _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, preFFNorm.Buffer, gw.Buffer, _scratch.GateBuf,
                 interSize, hiddenSize, _config.RmsNormEps,
-                hiddenBytes, preFFNorm.ByteSize, gw.ByteSize, interBytes, gw.Q8_0QuantWordOffset);
+                hiddenBytes, preFFNorm.ByteSize, gw.ByteSize, interBytes);
             var uw = _weights.GetTensor($"{prefix}.mlp.up_proj.weight");
             _ops.RmsNormGemmQ8_0MV(_scratch.HiddenA, preFFNorm.Buffer, uw.Buffer, _scratch.UpBuf,
                 interSize, hiddenSize, _config.RmsNormEps,
-                hiddenBytes, preFFNorm.ByteSize, uw.ByteSize, interBytes, uw.Q8_0QuantWordOffset);
+                hiddenBytes, preFFNorm.ByteSize, uw.ByteSize, interBytes);
         }
         else
         {
@@ -1384,7 +1396,7 @@ public sealed unsafe class TransformerEngine : IDisposable
     {
         var w = _weights.GetTensor($"{weightPrefix}.weight");
         _ops.GemmQ8_0Q8_1(_scratch.ActQ8_1, w.Buffer, output, N, K,
-            _scratch.ActQ8_1Size, w.ByteSize, outputBytes, w.Q8_0QuantWordOffset);
+            _scratch.ActQ8_1Size, w.ByteSize, outputBytes);
     }
 
     /// <summary>
@@ -1397,7 +1409,7 @@ public sealed unsafe class TransformerEngine : IDisposable
     {
         var w = _weights.GetTensor($"{weightPrefix}.weight");
         _ops.GemmQ8_0Dp4a(input, w.Buffer, output, N, K,
-            inputBytes, w.ByteSize, outputBytes, w.Q8_0QuantWordOffset);
+            inputBytes, w.ByteSize, outputBytes);
     }
 
     private void LinearProjection(string weightPrefix, Buffer input, Buffer output,
@@ -1429,7 +1441,7 @@ public sealed unsafe class TransformerEngine : IDisposable
             var w = _weights.GetTensor($"{weightPrefix}.weight");
             if (w.IsQ8_0)
                 _ops.GemmQ8_0(input, w.Buffer, output,
-                    M, N, K, inputBytes, w.ByteSize, outputBytes, w.Q8_0QuantWordOffset);
+                    M, N, K, inputBytes, w.ByteSize, outputBytes);
             else if (w.IsBF16)
                 _ops.GemmTransBBF16(input, w.Buffer, output,
                     M, N, K, inputBytes, w.ByteSize, outputBytes);

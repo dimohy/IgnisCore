@@ -6,39 +6,34 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Q8_0 (split layout) × float activation → float output
+// Q8_0 (interleaved padded) × float activation → float output
 // Inline Q8_1 quantization + hardware int8 dot product (dotPacked4x8EXT / DP4a)
 //
 // Eliminates separate quantize dispatch: float input → quantize per-block → DP4a
-// Same dispatch count as old float GEMV, but with DP4a compute benefit.
 //
-// Weight B: Q8_0 split layout
-//   [FP16 scales packed 2 per uint32][int8 quants packed 4 per uint32]
+// Weight B: Q8_0 interleaved padded blocks (9 × uint32 each)
+//   Word 0: FP16 scale (lower 16 bits)
+//   Words 1-8: 32 int8 quants packed as 8 × uint32
 //
-// Activation A: float32 vector (quantized inline per Q8_0 block of 32 elements)
-//   - Groups of 4 threads share one Q8_0 block (4 threads × 8 elements = 32)
+// Activation A: float32 vector (quantized inline per block of 32 elements)
+//   - Groups of 4 threads share one Q8_0 block
+//   - Each thread handles 8 activation elements within the block
 //   - Block max via subgroupShuffle (4-thread exchange)
 //   - Quantize: int8 = clamp(round(val * 127 / max), -128, 127)
 //   - Pack 4 int8 into uint32 for dotPacked4x8EXT
 //
 // Design: local_size = 32×4, 4 output rows per WG
-//   - Each warp of 32 threads processes one output row
-//   - K_PER_THREAD = 8 (2 uint32 = 8 int8 per load via 2 dotPacked4x8EXT)
-//   - Iteration stride: 32 threads × 8 elements = 256 elements
-//   - 4× unrolled inner loop for ILP
-//   - subgroupAdd for warp-level reduction
 
 layout(local_size_x = 32, local_size_y = 4) in;
 
 layout(set = 0, binding = 0) readonly  buffer BufA { float A_data[]; };  // float activation
-layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_data[]; };  // Q8_0 weight (split)
+layout(set = 0, binding = 1) readonly  buffer BufB { uint  B_data[]; };  // Q8_0 weight (interleaved)
 layout(set = 0, binding = 2) writeonly buffer BufC { float C[]; };       // output
 
 layout(push_constant) uniform PushConstants {
     uint M;               // must be 1
     uint N;               // output rows
     uint K;               // input cols (multiple of 32)
-    uint quantOffset;     // uint32 offset where quant section starts in B_data
 };
 
 void main() {
@@ -48,88 +43,18 @@ void main() {
     float sum = 0.0;
 
     if (n < N) {
-        uint blocks_per_row = K >> 5u;  // K / 32
-        uint K4 = K >> 2u;              // K / 4
-
-        // Weight layout pointers
-        uint w_scale_row_base = n * blocks_per_row;
-        uint w_quant_row_base = quantOffset + n * K4;
+        uint blocks_per_row = K >> 5u;
+        uint row_base = n * blocks_per_row * 9u;
 
         // Block-group info: 4 lanes share one Q8_0 block of 32 elements
         uint group_base = lane & ~3u;  // first lane in group (0, 4, 8, ..., 28)
+        uint lane_in_group = lane & 3u;
 
-        // 4× unrolled: 32 threads × 2 uint32 × 4 unroll = 1024 elements per unrolled block
-        uint iters4 = K4 >> 8u;  // K / 1024 full quad-iterations
+        for (uint b = lane >> 2u; b < blocks_per_row; b += 8u) {
+            uint block_base = row_base + b * 9u;
+            uint elem_base = b * 32u + lane_in_group * 8u;
 
-        for (uint i4 = 0u; i4 < iters4; i4++) {
-            uint base_off = (i4 << 8u) + lane * 2u;
-
-            [[unroll]] for (uint u = 0u; u < 4u; u++) {
-                uint off = base_off + u * 64u;
-                uint elem_base = off << 2u;  // element index = off * 4
-
-                // Read 8 float activation values
-                float f0 = A_data[elem_base];
-                float f1 = A_data[elem_base + 1u];
-                float f2 = A_data[elem_base + 2u];
-                float f3 = A_data[elem_base + 3u];
-                float f4 = A_data[elem_base + 4u];
-                float f5 = A_data[elem_base + 5u];
-                float f6 = A_data[elem_base + 6u];
-                float f7 = A_data[elem_base + 7u];
-
-                // Block max: exchange with 3 other threads in same block-group
-                float my_max = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
-                my_max = max(my_max, max(max(abs(f4), abs(f5)), max(abs(f6), abs(f7))));
-
-                float m0 = subgroupShuffle(my_max, group_base);
-                float m1 = subgroupShuffle(my_max, group_base + 1u);
-                float m2 = subgroupShuffle(my_max, group_base + 2u);
-                float m3 = subgroupShuffle(my_max, group_base + 3u);
-                float block_max = max(max(m0, m1), max(m2, m3));
-
-                // Quantize inline: float → int8 → packed uint32
-                float inv_scale = (block_max > 0.0) ? 127.0 / block_max : 0.0;
-                float a_scale = (block_max > 0.0) ? block_max / 127.0 : 0.0;
-
-                int q0 = clamp(int(round(f0 * inv_scale)), -128, 127);
-                int q1 = clamp(int(round(f1 * inv_scale)), -128, 127);
-                int q2 = clamp(int(round(f2 * inv_scale)), -128, 127);
-                int q3 = clamp(int(round(f3 * inv_scale)), -128, 127);
-                int q4 = clamp(int(round(f4 * inv_scale)), -128, 127);
-                int q5 = clamp(int(round(f5 * inv_scale)), -128, 127);
-                int q6 = clamp(int(round(f6 * inv_scale)), -128, 127);
-                int q7 = clamp(int(round(f7 * inv_scale)), -128, 127);
-
-                uint a_packed0 = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u)
-                               | ((uint(q2) & 0xFFu) << 16u) | ((uint(q3) & 0xFFu) << 24u);
-                uint a_packed1 = (uint(q4) & 0xFFu) | ((uint(q5) & 0xFFu) << 8u)
-                               | ((uint(q6) & 0xFFu) << 16u) | ((uint(q7) & 0xFFu) << 24u);
-
-                // Load weight quants (coalesced)
-                uint w0 = B_data[w_quant_row_base + off];
-                uint w1 = B_data[w_quant_row_base + off + 1u];
-
-                // DP4a signed int8 dot product (int32_t args for OpSDot)
-                int32_t dot0 = dotPacked4x8EXT(int32_t(w0), int32_t(a_packed0));
-                int32_t dot1 = dotPacked4x8EXT(int32_t(w1), int32_t(a_packed1));
-                int dot_sum = int(dot0) + int(dot1);
-
-                // Weight scale (FP16 from split layout)
-                uint blk = (off << 2u) >> 5u;  // element/32 = block index
-                uint w_s_abs = w_scale_row_base + blk;
-                vec2 w_sp = unpackHalf2x16(B_data[w_s_abs >> 1u]);
-                float w_scale = ((w_s_abs & 1u) == 0u) ? w_sp.x : w_sp.y;
-
-                sum += float(dot_sum) * w_scale * a_scale;
-            }
-        }
-
-        // Remainder: iterations that don't fill a full 4× unrolled block
-        uint rem_start = iters4 << 8u;
-        for (uint off = rem_start + lane * 2u; off < K4; off += 64u) {
-            uint elem_base = off << 2u;
-
+            // Read 8 float activation values
             float f0 = A_data[elem_base];
             float f1 = A_data[elem_base + 1u];
             float f2 = A_data[elem_base + 2u];
@@ -139,6 +64,7 @@ void main() {
             float f6 = A_data[elem_base + 6u];
             float f7 = A_data[elem_base + 7u];
 
+            // Block max: exchange with 3 other threads in same block-group
             float my_max = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
             my_max = max(my_max, max(max(abs(f4), abs(f5)), max(abs(f6), abs(f7))));
 
@@ -148,6 +74,7 @@ void main() {
             float m3 = subgroupShuffle(my_max, group_base + 3u);
             float block_max = max(max(m0, m1), max(m2, m3));
 
+            // Quantize inline: float → int8 → packed uint32
             float inv_scale = (block_max > 0.0) ? 127.0 / block_max : 0.0;
             float a_scale = (block_max > 0.0) ? block_max / 127.0 : 0.0;
 
@@ -165,17 +92,18 @@ void main() {
             uint a_packed1 = (uint(q4) & 0xFFu) | ((uint(q5) & 0xFFu) << 8u)
                            | ((uint(q6) & 0xFFu) << 16u) | ((uint(q7) & 0xFFu) << 24u);
 
-            uint w0 = B_data[w_quant_row_base + off];
-            uint w1 = B_data[w_quant_row_base + off + 1u];
+            // Load weight quants from interleaved block
+            // lane_in_group 0 → words 1,2; lane_in_group 1 → words 3,4; etc.
+            uint w0 = B_data[block_base + 1u + lane_in_group * 2u];
+            uint w1 = B_data[block_base + 2u + lane_in_group * 2u];
 
+            // DP4a signed int8 dot product
             int32_t dot0 = dotPacked4x8EXT(int32_t(w0), int32_t(a_packed0));
             int32_t dot1 = dotPacked4x8EXT(int32_t(w1), int32_t(a_packed1));
             int dot_sum = int(dot0) + int(dot1);
 
-            uint blk = (off << 2u) >> 5u;
-            uint w_s_abs = w_scale_row_base + blk;
-            vec2 w_sp = unpackHalf2x16(B_data[w_s_abs >> 1u]);
-            float w_scale = ((w_s_abs & 1u) == 0u) ? w_sp.x : w_sp.y;
+            // Weight scale (FP16 from word 0)
+            float w_scale = unpackHalf2x16(B_data[block_base]).x;
 
             sum += float(dot_sum) * w_scale * a_scale;
         }

@@ -8,9 +8,16 @@ models/
 # Temporary files
 tmp/
 
-# llama.cpp build artifacts
-llama.cpp/build/
-llama.cpp/build-cuda/
+# llama.cpp (reference implementation - not part of this project)
+llama.cpp/
+
+# Vibe-coding / AI agent artifacts
+AGENTS.md
+PRD.md
+.github/agents/
+.github/prompts/
+.github/skills/
+docs/
 
 # IDE
 .vs/

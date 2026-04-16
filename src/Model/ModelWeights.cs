@@ -430,37 +430,25 @@ public sealed class ModelWeights : IDisposable
             }
             else if (info.Type is GgmlType.Q8_0)
             {
-                // Q8_0 split layout: [scales: FP16 as uint16[totalBlocks]] [quants: int8 packed as uint32[totalElements/4]]
+                // Q8_0 interleaved padded blocks: 9 × uint32 per block (36 bytes)
+                // Word[0] = FP16 scale (lower 16 bits), Word[1..8] = 32 int8 quants
                 long totalBlocks = totalElements / 32;
-                long scaleBytes = totalBlocks * sizeof(ushort);
-                long scaleBytesAligned = (scaleBytes + 3) & ~3L; // align to 4 bytes for uint32 access
-                long quantWords = totalElements / 4;
-                long quantOffsetWords = scaleBytesAligned / sizeof(uint);
-                ulong byteSize = (ulong)scaleBytesAligned + (ulong)(quantWords * sizeof(uint));
-                Console.Write($"\n    [{_tensors.Count}] {hfName}: Q8_0 {string.Join("x", info.Shape)} => {byteSize / (1024 * 1024)}MB Q8_0-Split");
+                ulong byteSize = (ulong)(totalBlocks * 9 * sizeof(uint));
+                Console.Write($"\n    [{_tensors.Count}] {hfName}: Q8_0 {string.Join("x", info.Shape)} => {byteSize / (1024 * 1024)}MB Q8_0-Interleaved");
 
                 var (device, deviceMem) = _bufferManager.CreateDeviceBuffer(byteSize);
                 const int chunkBlocks = 1024 * 1024;
 
-                _ggufFile.ReadQ8_0SplitChunked(ggufName, chunkBlocks,
-                    (scaleData, validCount, scaleOff) =>
+                _ggufFile.ReadQ8_0AsPaddedUint32Chunked(ggufName, chunkBlocks,
+                    (chunkData, validWords, wordOffset) =>
                     {
-                        // Upload FP16 scales at scale section offset
-                        ulong destByteOffset = (ulong)scaleOff * sizeof(ushort);
+                        ulong destByteOffset = (ulong)wordOffset * sizeof(uint);
                         _bufferManager.UploadToDeviceBufferChunkedAtOffset(device,
-                            scaleData.AsSpan(0, validCount), destByteOffset);
-                    },
-                    (quantData, validWords, quantOff) =>
-                    {
-                        // Upload packed int8 quants at quant section offset
-                        ulong destByteOffset = (ulong)scaleBytesAligned + (ulong)quantOff * sizeof(uint);
-                        _bufferManager.UploadToDeviceBufferChunkedAtOffset(device,
-                            quantData.AsSpan(0, validWords), destByteOffset);
+                            chunkData.AsSpan(0, validWords), destByteOffset);
                     });
 
                 _tensors[hfName] = new GpuTensor(device, deviceMem, info.Shape,
-                    (int)Math.Min(totalElements, int.MaxValue), byteSize, IsQ8_0: true,
-                    Q8_0QuantWordOffset: (uint)quantOffsetWords);
+                    (int)Math.Min(totalElements, int.MaxValue), byteSize, IsQ8_0: true);
                 _totalUploadedBytes += byteSize;
             }
             else
@@ -582,5 +570,4 @@ public readonly record struct GpuTensor(
     ulong ByteSize,
     bool IsFP16 = false,
     bool IsBF16 = false,
-    bool IsQ8_0 = false,
-    uint Q8_0QuantWordOffset = 0);
+    bool IsQ8_0 = false);

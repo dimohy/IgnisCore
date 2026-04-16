@@ -1018,9 +1018,9 @@ public sealed unsafe class TensorOps : IDisposable
     /// </summary>
     public void RmsNormGemmQ8_0MV(Buffer input, Buffer normWeight, Buffer bQ8_0, Buffer output,
         uint N, uint K, float eps,
-        ulong inputSize, ulong normSize, ulong bSize, ulong outputSize, uint quantWordOffset)
+        ulong inputSize, ulong normSize, ulong bSize, ulong outputSize)
     {
-        var pipeline = GetOrCreatePipeline("gemm_q8_0_mv_norm", 4, pushConstantSize: 16);
+        var pipeline = GetOrCreatePipeline("gemm_q8_0_mv_norm", 4, pushConstantSize: 12);
         var ds = pipeline.AllocateDescriptorSet();
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
@@ -1031,24 +1031,23 @@ public sealed unsafe class TensorOps : IDisposable
         ];
         pipeline.UpdateDescriptorSet(ds, bindings);
 
-        Span<byte> pc = stackalloc byte[16];
+        Span<byte> pc = stackalloc byte[12];
         MemoryMarshal.Write(pc, N);
         MemoryMarshal.Write(pc[4..], K);
         MemoryMarshal.Write(pc[8..], eps);
-        MemoryMarshal.Write(pc[12..], quantWordOffset);
         fixed (byte* pPC = pc)
         {
-            DispatchCompute(pipeline, ds, pPC, 16, (N + 3) / 4, 1, 1);
+            DispatchCompute(pipeline, ds, pPC, 12, (N + 3) / 4, 1, 1);
         }
     }
 
     /// <summary>
-    /// GEMM with transposed Q8_0 B (split layout): C = A × B_q8_0^T.
-    /// A: [M, K] float32, B: [N, K] Q8_0 split layout, C: [M, N] float32
-    /// Split layout: [scales: FP16 packed as uint16] [quants: int8 packed as uint32]
+    /// GEMM with transposed Q8_0 B (interleaved padded blocks): C = A × B_q8_0^T.
+    /// A: [M, K] float32, B: [N, K] Q8_0 interleaved, C: [M, N] float32
+    /// Interleaved: 9 × uint32 per block [FP16 scale | 8 × uint32 quants]
     /// </summary>
     public void GemmQ8_0(Buffer a, Buffer bQ8_0, Buffer c, uint M, uint N, uint K,
-        ulong sizeA, ulong sizeBQ8_0, ulong sizeC, uint quantWordOffset)
+        ulong sizeA, ulong sizeBQ8_0, ulong sizeC)
     {
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
@@ -1057,40 +1056,40 @@ public sealed unsafe class TensorOps : IDisposable
             (2, c, sizeC),
         ];
 
-        Span<uint> pc = stackalloc uint[4];
-        pc[0] = M; pc[1] = N; pc[2] = K; pc[3] = quantWordOffset;
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = M; pc[1] = N; pc[2] = K;
 
         if (M == 1)
         {
-            // Q8_0 MV split layout: 32×4 WG, 4 rows per workgroup, coalesced quant reads
-            var pipeline = GetOrCreatePipeline("gemm_q8_0_mv", 3, pushConstantSize: 16);
+            // Q8_0 interleaved MV: 32×4 WG, 4 rows per workgroup
+            var pipeline = GetOrCreatePipeline("gemm_q8_0_mv", 3, pushConstantSize: 12);
             var ds = pipeline.AllocateDescriptorSet();
             pipeline.UpdateDescriptorSet(ds, bindings);
             fixed (uint* pPC = pc)
             {
-                DispatchCompute(pipeline, ds, pPC, 16, (N + 3) / 4, 1, 1);
+                DispatchCompute(pipeline, ds, pPC, 12, (N + 3) / 4, 1, 1);
             }
         }
         else
         {
-            // Q8_0 tiled GEMM split layout for prefill (M>1)
-            var pipeline = GetOrCreatePipeline("gemm_q8_0", 3, pushConstantSize: 16);
+            // Q8_0 tiled GEMM interleaved for prefill (M>1)
+            var pipeline = GetOrCreatePipeline("gemm_q8_0", 3, pushConstantSize: 12);
             var ds = pipeline.AllocateDescriptorSet();
             pipeline.UpdateDescriptorSet(ds, bindings);
             fixed (uint* pPC = pc)
             {
-                DispatchCompute(pipeline, ds, pPC, 16, (N + 15) / 16, (M + 15) / 16, 1);
+                DispatchCompute(pipeline, ds, pPC, 12, (N + 15) / 16, (M + 15) / 16, 1);
             }
         }
     }
 
     /// <summary>
-    /// Q8_0 (split layout) × float activation Matrix-Vector Multiply using inline
+    /// Q8_0 (interleaved) × float activation Matrix-Vector Multiply using inline
     /// Q8_1 quantization + hardware int8 dot product (dotPacked4x8EXT / DP4a).
     /// No separate quantize dispatch needed. Only supports M=1 decode path.
     /// </summary>
     public void GemmQ8_0Dp4a(Buffer actFloat, Buffer bQ8_0, Buffer c, uint N, uint K,
-        ulong sizeActFloat, ulong sizeBQ8_0, ulong sizeC, uint quantWordOffset)
+        ulong sizeActFloat, ulong sizeBQ8_0, ulong sizeC)
     {
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
@@ -1099,18 +1098,17 @@ public sealed unsafe class TensorOps : IDisposable
             (2, c, sizeC),
         ];
 
-        Span<uint> pc = stackalloc uint[4];
+        Span<uint> pc = stackalloc uint[3];
         pc[0] = 1;  // M = 1
         pc[1] = N;
         pc[2] = K;
-        pc[3] = quantWordOffset;
 
-        var pipeline = GetOrCreatePipeline("gemm_q8_0_dp4a_mv", 3, pushConstantSize: 16);
+        var pipeline = GetOrCreatePipeline("gemm_q8_0_dp4a_mv", 3, pushConstantSize: 12);
         var ds = pipeline.AllocateDescriptorSet();
         pipeline.UpdateDescriptorSet(ds, bindings);
         fixed (uint* pPC = pc)
         {
-            DispatchCompute(pipeline, ds, pPC, 16, (N + 3) / 4, 1, 1);
+            DispatchCompute(pipeline, ds, pPC, 12, (N + 3) / 4, 1, 1);
         }
     }
 
@@ -1202,12 +1200,12 @@ public sealed unsafe class TensorOps : IDisposable
     }
 
     /// <summary>
-    /// Q8_0 (split layout) × Q8_1 (quantized activation) Matrix-Vector Multiply
+    /// Q8_0 (interleaved) × Q8_1 (quantized activation) Matrix-Vector Multiply
     /// using hardware int8 dot product (dotPacked4x8EXT / DP4a).
     /// Only supports M=1 decode path.
     /// </summary>
     public void GemmQ8_0Q8_1(Buffer actQ8_1, Buffer bQ8_0, Buffer c, uint N, uint K,
-        ulong actQ8_1Size, ulong sizeBQ8_0, ulong sizeC, uint quantWordOffset)
+        ulong actQ8_1Size, ulong sizeBQ8_0, ulong sizeC)
     {
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
@@ -1216,31 +1214,30 @@ public sealed unsafe class TensorOps : IDisposable
             (2, c, sizeC),
         ];
 
-        Span<uint> pc = stackalloc uint[5];
+        Span<uint> pc = stackalloc uint[4];
         pc[0] = 1;              // M = 1
         pc[1] = N;
         pc[2] = K;
-        pc[3] = quantWordOffset;
-        pc[4] = K / 4;          // actScaleOffset: float32 scales start after K/4 packed quants
+        pc[3] = K / 4;          // actScaleOffset: float32 scales start after K/4 packed quants
 
-        var pipeline = GetOrCreatePipeline("gemm_q8_0_mv_q8_1", 3, pushConstantSize: 20);
+        var pipeline = GetOrCreatePipeline("gemm_q8_0_mv_q8_1", 3, pushConstantSize: 16);
         var ds = pipeline.AllocateDescriptorSet();
         pipeline.UpdateDescriptorSet(ds, bindings);
         fixed (uint* pPC = pc)
         {
             // 4 rows per workgroup (local_size_y = 4)
-            DispatchCompute(pipeline, ds, pPC, 20, (N + 3) / 4, 1, 1);
+            DispatchCompute(pipeline, ds, pPC, 16, (N + 3) / 4, 1, 1);
         }
     }
 
     /// <summary>
-    /// Embedding lookup with Q8_0 table (split layout on GPU).
+    /// Embedding lookup with Q8_0 table (interleaved padded blocks on GPU).
     /// output[i*dim+j] = dequant_q8_0(table[token_ids[i], j])
     /// </summary>
     public void EmbeddingQ8_0(Buffer embeddingTableQ8_0, Buffer tokenIds, Buffer output,
-        uint seqLen, uint dim, ulong tableSize, ulong outputSize, uint quantWordOffset, uint vocabSize)
+        uint seqLen, uint dim, ulong tableSize, ulong outputSize, uint vocabSize)
     {
-        var pipeline = GetOrCreatePipeline("embedding_q8_0", 3, pushConstantSize: 16);
+        var pipeline = GetOrCreatePipeline("embedding_q8_0", 3, pushConstantSize: 12);
         var ds = pipeline.AllocateDescriptorSet();
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
@@ -1250,15 +1247,14 @@ public sealed unsafe class TensorOps : IDisposable
         ];
         pipeline.UpdateDescriptorSet(ds, bindings);
 
-        Span<uint> pc = stackalloc uint[4];
+        Span<uint> pc = stackalloc uint[3];
         pc[0] = seqLen;
         pc[1] = dim;
-        pc[2] = quantWordOffset;
-        pc[3] = vocabSize;
+        pc[2] = vocabSize;
         fixed (uint* pPC = pc)
         {
             uint total = seqLen * dim;
-            DispatchCompute(pipeline, ds, pPC, 16, (total + 255) / 256, 1, 1);
+            DispatchCompute(pipeline, ds, pPC, 12, (total + 255) / 256, 1, 1);
         }
     }
 

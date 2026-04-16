@@ -1,11 +1,11 @@
 #version 450
 
-// Q8_0 Embedding lookup — Split Layout v2
-// output[i*dim+j] = scale[token_ids[i], j/32] * quant[token_ids[i], j]
+// Q8_0 Embedding lookup — Interleaved Padded Blocks
+// output[i*dim+j] = scale[token_id, j/32] * quant[token_id, j]
 //
-// Split layout buffer:
-//   [scales: FP16 packed as uint16, ceil(totalBlocks/2) uint32]
-//   [quants: int8 packed 4 per uint32, totalElements/4 uint32]
+// Buffer layout: 9 × uint32 per block (padded from 34-byte GGUF blocks)
+//   Word 0: FP16 scale (lower 16 bits, upper zero)
+//   Words 1-8: 32 int8 quants packed as 8 × uint32
 
 layout(local_size_x = 256) in;
 
@@ -16,7 +16,6 @@ layout(set = 0, binding = 2) writeonly buffer Output { float out_data[]; };
 layout(push_constant) uniform PushConstants {
     uint seq_len;
     uint dim;           // embedding dimension (multiple of 32)
-    uint quantOffset;   // uint32 offset where quant section starts
     uint vocab_size;    // vocabulary size (rows in embedding table)
 };
 
@@ -29,20 +28,20 @@ void main() {
     uint dim_idx = idx % dim;
     uint token_id = ids[seq_idx];
 
-    uint blocks_per_row = dim >> 5u;    // dim / 32
-    uint K4 = dim >> 2u;               // dim / 4
-    uint block_in_row = dim_idx >> 5u;  // which block in the row
+    uint blocks_per_row = dim >> 5u;        // dim / 32
+    uint block_in_row = dim_idx >> 5u;      // which block in the row
+    uint elem_in_block = dim_idx & 31u;     // element position within block
 
-    // Scale: FP16 at index (token_id * blocks_per_row + block_in_row)
-    uint s_abs = token_id * blocks_per_row + block_in_row;
-    uint s_word = s_abs >> 1u;
-    vec2 s_pair = unpackHalf2x16(table_data[s_word]);
-    float scale = ((s_abs & 1u) == 0u) ? s_pair.x : s_pair.y;
+    // Block base word index: 9 words per padded block
+    uint block_base = (token_id * blocks_per_row + block_in_row) * 9u;
 
-    // Quant: int8 at quant section offset
-    uint q_idx = quantOffset + token_id * K4 + (dim_idx >> 2u);
-    uint packed = table_data[q_idx];
-    uint byte_idx = dim_idx & 3u;
+    // Scale: FP16 in lower 16 bits of word 0
+    float scale = unpackHalf2x16(table_data[block_base]).x;
+
+    // Quant: int8 within words 1-8
+    uint word_idx = elem_in_block >> 2u;    // which uint32 (0-7)
+    uint byte_idx = elem_in_block & 3u;     // which byte in that uint32
+    uint packed = table_data[block_base + 1u + word_idx];
     int quant = bitfieldExtract(int(packed), int(byte_idx * 8u), 8);
 
     out_data[idx] = scale * float(quant);
