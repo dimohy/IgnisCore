@@ -25,15 +25,56 @@ public sealed unsafe class TensorOps : IDisposable
     private int _batchDispatchCount;
     private int _batchBarrierCount;
 
+    // Descriptor set caching: reuse across decode tokens (buffers are static)
+    private bool _dsCacheEnabled;
+
+    // Sequential descriptor set replay for decode
+    private readonly List<DescriptorSet> _dsReplayList = [];
+    private bool _dsReplayRecording; // true = first pass, recording DS sequence
+    private bool _dsReplayActive;    // true = subsequent passes, replaying
+
     // Profiling: CPU record vs GPU execute
     public double LastCpuRecordMs { get; private set; }
     public double LastGpuExecuteMs { get; private set; }
     public double LastCleanupMs { get; private set; }
     public int LastDispatchCount { get; private set; }
     public int LastBarrierCount { get; private set; }
+    public int LastDsCacheHits { get; private set; }
+    public int LastDsCacheMisses { get; private set; }
 
     public VulkanContext Context => _ctx;
     public BufferManager BufferManager => _bufferManager;
+
+    /// <summary>
+    /// Enable descriptor set caching for decode.
+    /// When enabled, descriptor sets are reused across tokens (buffers are static in decode).
+    /// </summary>
+    public bool DescriptorCacheEnabled
+    {
+        get => _dsCacheEnabled;
+        set => _dsCacheEnabled = value;
+    }
+
+    /// <summary>
+    /// Invalidate the descriptor set cache (call when buffers change, e.g., prefill resize).
+    /// Resets pools to free all cached descriptor sets, then clears the replay list.
+    /// </summary>
+    public void InvalidateDescriptorCache()
+    {
+        if (_dsReplayList.Count > 0)
+        {
+            foreach (var pipeline in _pipelines.Values)
+                pipeline.ResetPool();
+        }
+        _dsReplayList.Clear();
+        _dsReplayActive = false;
+        _dsReplayRecording = false;
+
+        ComputePipeline.ReplayActive = false;
+        ComputePipeline.ReplayRecording = false;
+        ComputePipeline.ReplayList = null;
+        ComputePipeline.ReplayIdx = 0;
+    }
 
     public TensorOps(VulkanContext ctx, BufferManager bufferManager)
     {
@@ -151,7 +192,7 @@ public sealed unsafe class TensorOps : IDisposable
         ulong inputSize, ulong weightSize, ulong residualSize, ulong outputSize,
         float scale = 1.0f)
     {
-        var pipeline = GetOrCreatePipeline("rmsnorm_residual", 4, pushConstantSize: 8);
+        var pipeline = GetOrCreatePipeline("rmsnorm_residual", 4, pushConstantSize: 12);
         var ds = pipeline.AllocateDescriptorSet();
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
@@ -162,12 +203,13 @@ public sealed unsafe class TensorOps : IDisposable
         ];
         pipeline.UpdateDescriptorSet(ds, bindings);
 
-        Span<byte> pc = stackalloc byte[8];
+        Span<byte> pc = stackalloc byte[12];
         MemoryMarshal.Write(pc, dim);
         MemoryMarshal.Write(pc[4..], eps);
+        MemoryMarshal.Write(pc[8..], scale);
         fixed (byte* pPC = pc)
         {
-            DispatchCompute(pipeline, ds, pPC, 8, rows, 1, 1);
+            DispatchCompute(pipeline, ds, pPC, 12, rows, 1, 1);
         }
     }
 
@@ -1606,6 +1648,34 @@ public sealed unsafe class TensorOps : IDisposable
         _lastBoundPipeline = default;
         _batchDispatchCount = 0;
         _batchBarrierCount = 0;
+
+        // Descriptor set replay: if cache has entries from previous decode, enter replay mode
+        if (_dsCacheEnabled && _dsReplayList.Count > 0)
+        {
+            ComputePipeline.ReplayActive = true;
+            ComputePipeline.ReplayRecording = false;
+            ComputePipeline.ReplayList = _dsReplayList;
+            ComputePipeline.ReplayIdx = 0;
+            _dsReplayActive = true;
+            _dsReplayRecording = false;
+        }
+        else if (_dsCacheEnabled)
+        {
+            ComputePipeline.ReplayActive = false;
+            ComputePipeline.ReplayRecording = true;
+            ComputePipeline.ReplayList = _dsReplayList;
+            ComputePipeline.ReplayIdx = 0;
+            _dsReplayActive = false;
+            _dsReplayRecording = true;
+        }
+        else
+        {
+            ComputePipeline.ReplayActive = false;
+            ComputePipeline.ReplayRecording = false;
+            ComputePipeline.ReplayList = null;
+            _dsReplayActive = false;
+            _dsReplayRecording = false;
+        }
     }
 
     /// <summary>
@@ -1772,9 +1842,19 @@ public sealed unsafe class TensorOps : IDisposable
         _submittedCmds.Clear();
         _ctx.Vk.FreeCommandBuffers(_ctx.Device, _ctx.CommandPool, 1, &cmd);
 
-        // Reset descriptor pools for all pipelines at once
-        foreach (var pipeline in _pipelines.Values)
-            pipeline.ResetPool();
+        // Reset descriptor pools for all pipelines at once (skip when caching)
+        if (!_dsCacheEnabled)
+        {
+            foreach (var pipeline in _pipelines.Values)
+                pipeline.ResetPool();
+        }
+
+        LastDsCacheHits = _dsReplayActive ? ComputePipeline.ReplayIdx : 0;
+        LastDsCacheMisses = _dsReplayRecording ? _dsReplayList.Count : 0;
+
+        // Disable replay state after batch
+        ComputePipeline.ReplayActive = false;
+        ComputePipeline.ReplayRecording = false;
 
         var cleanupEnd = System.Diagnostics.Stopwatch.GetTimestamp();
         LastCleanupMs = (cleanupEnd - cleanupStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;

@@ -1,9 +1,10 @@
 #version 450
 
-// Fused RMSNorm + ResidualAdd:
-// output[i] = residual[i] + (input[i] / rms) * weight[i]
+// Fused RMSNorm + ResidualAdd + optional output scale:
+// output[i] = scale * (residual[i] + (input[i] / rms) * weight[i])
 // rms = sqrt(mean(x^2) + eps)
 // Saves one dispatch + barrier compared to separate RmsNorm + ResidualAdd.
+// When scale=1.0, this is equivalent to standard RmsNorm+ResidualAdd.
 // Each workgroup processes one row (vector).
 
 layout(local_size_x = 256) in;
@@ -16,6 +17,7 @@ layout(set = 0, binding = 3) buffer OutputBuffer    { float output_data[]; };
 layout(push_constant) uniform PushConstants {
     uint dim;       // vector dimension
     float eps;      // epsilon (typically 1e-6)
+    float scale;    // output scale (typically 1.0, or layer_scalar)
 };
 
 shared float shared_sum[256];
@@ -43,11 +45,11 @@ void main() {
         barrier();
     }
 
-    // Step 3: compute rms, normalize, and add residual
+    // Step 3: compute rms, normalize, scale, and add residual
     float rms = sqrt(shared_sum[0] / float(dim) + eps);
 
     for (uint i = tid; i < dim; i += 256) {
         uint idx = base_offset + i;
-        output_data[idx] = residual[idx] + (input_data[idx] / rms) * weight[i];
+        output_data[idx] = scale * (residual[idx] + (input_data[idx] / rms) * weight[i]);
     }
 }

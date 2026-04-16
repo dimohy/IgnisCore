@@ -15,6 +15,13 @@ public sealed unsafe class ComputePipeline : IDisposable
     private DescriptorPool _descriptorPool;
     private bool _disposed;
 
+    // Sequential descriptor set replay (controlled by TensorOps)
+    // Eliminates vkAllocateDescriptorSets + vkUpdateDescriptorSets in decode.
+    internal static List<DescriptorSet>? ReplayList;
+    internal static int ReplayIdx;
+    internal static bool ReplayActive;
+    internal static bool ReplayRecording;
+
     public Pipeline Pipeline => _pipeline;
     public PipelineLayout PipelineLayout => _pipelineLayout;
     public DescriptorSetLayout DescriptorSetLayout => _descriptorSetLayout;
@@ -36,6 +43,10 @@ public sealed unsafe class ComputePipeline : IDisposable
 
     public DescriptorSet AllocateDescriptorSet()
     {
+        // Replay mode: return cached descriptor set (skip vkAllocateDescriptorSets)
+        if (ReplayActive && ReplayList is not null && ReplayIdx < ReplayList.Count)
+            return ReplayList[ReplayIdx]; // index advanced in UpdateDescriptorSet
+
         var layout = _descriptorSetLayout;
         var allocInfo = new DescriptorSetAllocateInfo
         {
@@ -71,6 +82,17 @@ public sealed unsafe class ComputePipeline : IDisposable
         DescriptorSet descriptorSet,
         ReadOnlySpan<(uint Binding, Silk.NET.Vulkan.Buffer Buffer, ulong Size)> bufferBindings)
     {
+        // Replay mode: skip vkUpdateDescriptorSets (bindings unchanged from previous decode)
+        if (ReplayActive && ReplayList is not null && ReplayIdx < ReplayList.Count)
+        {
+            ReplayIdx++;
+            return;
+        }
+
+        // Recording mode: save descriptor set for future replay
+        if (ReplayRecording && ReplayList is not null)
+            ReplayList.Add(descriptorSet);
+
         Span<WriteDescriptorSet> writes = stackalloc WriteDescriptorSet[bufferBindings.Length];
         Span<DescriptorBufferInfo> bufferInfos = stackalloc DescriptorBufferInfo[bufferBindings.Length];
 

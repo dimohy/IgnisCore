@@ -173,6 +173,16 @@ public sealed unsafe class TransformerEngine : IDisposable
         uint seqLen = (uint)tokenIds.Length;
         uint hiddenSize = (uint)_config.HiddenSize;
         uint posOffset = _kvCache.KvLength;
+
+        // Enable descriptor set caching for decode (seqLen=1): buffers are static across tokens
+        bool isDecode = seqLen == 1;
+        if (isDecode && !_ops.DescriptorCacheEnabled)
+            _ops.DescriptorCacheEnabled = true;
+        else if (!isDecode && _ops.DescriptorCacheEnabled)
+        {
+            _ops.InvalidateDescriptorCache();
+            _ops.DescriptorCacheEnabled = false;
+        }
         ulong hiddenBytes = (ulong)(seqLen * hiddenSize * sizeof(float));
 
         // 1. Upload token IDs to GPU
@@ -295,8 +305,10 @@ public sealed unsafe class TransformerEngine : IDisposable
 
         // 4. Run transformer layers
         int maxLayersToRun = MaxLayersDebug >= 0 ? Math.Min(MaxLayersDebug, _config.NumHiddenLayers) : _config.NumHiddenLayers;
-        // Pipeline splits: submit CBs early so GPU can start while CPU records remaining layers
-        int splitInterval = Math.Max(1, maxLayersToRun / 14);
+        // Pipeline splits: submit CBs early so GPU can start while CPU records remaining layers.
+        // Fewer splits = less QueueSubmit+AllocCB overhead (~55μs each).
+        // 3 splits is optimal: enough pipelining, minimal overhead.
+        int splitInterval = Math.Max(1, maxLayersToRun / 3);
         for (int layer = 0; layer < maxLayersToRun; layer++)
         {
             // CPU/GPU pipelining: submit chunks so GPU starts executing
@@ -739,8 +751,9 @@ public sealed unsafe class TransformerEngine : IDisposable
         // Q8_1 MV path: quantize activation once, reuse for multiple Q8_0 GEMVs via dotPacked4x8EXT
         bool useQ8_1Mv = _q8_0Embedding && seqLen == 1 && !DebugForceSlowDecode;
 
-        // Fused RmsNorm+Q8_1: disabled (parallelism collapse — single WG of 32 threads)
-        bool fuseNormQuantize = false;
+        // Fused RmsNorm+Q8_1: single WG of 256 threads for decode (seqLen=1).
+        // Eliminates 1 dispatch + 1 barrier per invocation (2x: attn + MLP).
+        bool fuseNormQuantize = useQ8_1Mv;
 
         _ops.InsertBarrier(); // B1: HiddenA from previous layer
         if (!fuseAttnNorm && !fuseNormQuantize)
@@ -1294,21 +1307,15 @@ public sealed unsafe class TransformerEngine : IDisposable
                 seqLen, hiddenSize, interSize, interBytes, hiddenBytes);
         }
 
-        // ─── Post-Feedforward Norm + Residual (fused) + Layer Scalar ───
+        // ─── Post-Feedforward Norm + Residual + Layer Scalar (fused) ───
+        float layerScalar = _layerScalars[layer];
         _ops.InsertBarrier(); // B13: ProjOut from down projection
         var postFFNorm = _weights.GetTensor($"{prefix}.post_feedforward_layernorm.weight");
         _ops.RmsNormResidual(_scratch.ProjOut, postFFNorm.Buffer, _scratch.HiddenA, _scratch.HiddenB,
             seqLen, hiddenSize, _config.RmsNormEps,
-            hiddenBytes, postFFNorm.ByteSize, hiddenBytes, hiddenBytes); // scale=1.0 (default)
+            hiddenBytes, postFFNorm.ByteSize, hiddenBytes, hiddenBytes,
+            layerScalar); // fold layer_scalar into fused op: output = scalar * (residual + norm(x))
         SwapHidden();  // HiddenA = hidden state after MLP
-        }
-
-        // ─── Layer Scalar (original path for isolation test) ───
-        float layerScalar = _layerScalars[layer];
-        if (layerScalar != 1.0f)
-        {
-            _ops.InsertBarrier(); // B18: HiddenA from post-FFN norm
-            _ops.Scale(_scratch.HiddenA, _scratch.HiddenA, seqLen * hiddenSize, layerScalar, hiddenBytes);
         }
 
         // ─── Per-Layer Input ───
