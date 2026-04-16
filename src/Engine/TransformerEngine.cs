@@ -176,8 +176,10 @@ public sealed unsafe class TransformerEngine : IDisposable
 
         // Enable descriptor set caching for decode (seqLen=1): buffers are static across tokens
         bool isDecode = seqLen == 1;
-        // NOTE: descriptor cache disabled due to correctness bug (logits get stuck).
-        // TODO(perf): investigate and re-enable.
+        // NOTE: descriptor cache disabled due to correctness bug (replay mismatch produces garbage output).
+        // Bug is separate from layer_scalar fix (commit 81e8f67). Symptom: first decode token correct,
+        // subsequent tokens produce garbage — likely replay index desync or stale buffer reference.
+        // TODO(perf): investigate AllocateDescriptorSet/UpdateDescriptorSet pairing and re-enable.
         if (false && isDecode && !_ops.DescriptorCacheEnabled)
             _ops.DescriptorCacheEnabled = true;
         else if (!isDecode && _ops.DescriptorCacheEnabled)
@@ -1230,20 +1232,6 @@ public sealed unsafe class TransformerEngine : IDisposable
 
             // End batch to flush GPU work, then read back
             _ops.EndBatch();
-
-            // Dump q_norm weight for this layer
-            var qNormT = _weights.GetTensor($"{prefix}.self_attn.q_norm.weight");
-            var qNormData = _buf.DebugReadDeviceBuffer(qNormT.Buffer, (int)(qNormT.ByteSize / 4));
-            Console.WriteLine($"  [DBG L{layer}] q_norm.weight[0..7]: [{qNormData[0]:G5}, {qNormData[1]:G5}, {qNormData[2]:G5}, {qNormData[3]:G5}, {qNormData[4]:G5}, {qNormData[5]:G5}, {qNormData[6]:G5}, {qNormData[7]:G5}] count={qNormData.Length}");
-            Console.WriteLine($"  [DBG L{layer}] q_norm stats: min={qNormData.Min():G5}, max={qNormData.Max():G5}, mean={qNormData.Average():G5}");
-            var kNormT = _weights.GetTensor($"{prefix}.self_attn.k_norm.weight");
-            var kNormData = _buf.DebugReadDeviceBuffer(kNormT.Buffer, (int)(kNormT.ByteSize / 4));
-            Console.WriteLine($"  [DBG L{layer}] k_norm.weight[0..7]: [{kNormData[0]:G5}, {kNormData[1]:G5}, {kNormData[2]:G5}, {kNormData[3]:G5}, {kNormData[4]:G5}, {kNormData[5]:G5}, {kNormData[6]:G5}, {kNormData[7]:G5}] count={kNormData.Length}");
-            Console.WriteLine($"  [DBG L{layer}] k_norm stats: min={kNormData.Min():G5}, max={kNormData.Max():G5}, mean={kNormData.Average():G5}");
-            var attnNormT = _weights.GetTensor($"{prefix}.input_layernorm.weight");
-            var attnNormData = _buf.DebugReadDeviceBuffer(attnNormT.Buffer, (int)(attnNormT.ByteSize / 4));
-            Console.WriteLine($"  [DBG L{layer}] attn_norm.weight[0..7]: [{attnNormData[0]:G5}, {attnNormData[1]:G5}, {attnNormData[2]:G5}, {attnNormData[3]:G5}, {attnNormData[4]:G5}, {attnNormData[5]:G5}, {attnNormData[6]:G5}, {attnNormData[7]:G5}] count={attnNormData.Length}");
-            Console.WriteLine($"  [DBG L{layer}] attn_norm stats: min={attnNormData.Min():G5}, max={attnNormData.Max():G5}, mean={attnNormData.Average():G5}");
 
             // Read Q (first head, first position)
             var qData = _buf.DebugReadDeviceBuffer(_scratch.QBuf, (int)(qDim2 * seqLen));
