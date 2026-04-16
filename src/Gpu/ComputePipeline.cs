@@ -22,6 +22,10 @@ public sealed unsafe class ComputePipeline : IDisposable
     internal static bool ReplayActive;
     internal static bool ReplayRecording;
 
+    // Diagnostics: count Allocate/Update calls to verify pairing
+    internal static int DiagAllocCount;
+    internal static int DiagUpdateCount;
+
     public Pipeline Pipeline => _pipeline;
     public PipelineLayout PipelineLayout => _pipelineLayout;
     public DescriptorSetLayout DescriptorSetLayout => _descriptorSetLayout;
@@ -43,6 +47,7 @@ public sealed unsafe class ComputePipeline : IDisposable
 
     public DescriptorSet AllocateDescriptorSet()
     {
+        DiagAllocCount++;
         // Replay mode: return cached descriptor set (skip vkAllocateDescriptorSets)
         if (ReplayActive && ReplayList is not null && ReplayIdx < ReplayList.Count)
             return ReplayList[ReplayIdx]; // index advanced in UpdateDescriptorSet
@@ -82,6 +87,7 @@ public sealed unsafe class ComputePipeline : IDisposable
         DescriptorSet descriptorSet,
         ReadOnlySpan<(uint Binding, Silk.NET.Vulkan.Buffer Buffer, ulong Size)> bufferBindings)
     {
+        DiagUpdateCount++;
         // Replay mode: skip vkUpdateDescriptorSets (bindings unchanged from previous decode)
         if (ReplayActive && ReplayList is not null && ReplayIdx < ReplayList.Count)
         {

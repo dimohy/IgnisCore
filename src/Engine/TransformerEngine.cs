@@ -176,10 +176,16 @@ public sealed unsafe class TransformerEngine : IDisposable
 
         // Enable descriptor set caching for decode (seqLen=1): buffers are static across tokens
         bool isDecode = seqLen == 1;
-        // NOTE: descriptor cache disabled due to correctness bug (replay mismatch produces garbage output).
-        // Bug is separate from layer_scalar fix (commit 81e8f67). Symptom: first decode token correct,
-        // subsequent tokens produce garbage — likely replay index desync or stale buffer reference.
-        // TODO(perf): investigate AllocateDescriptorSet/UpdateDescriptorSet pairing and re-enable.
+        // NOTE: descriptor cache disabled due to SwapHidden() vs replay conflict.
+        // Root cause (confirmed via IGNIS_DSCACHE_DIAG session 49):
+        //   - Record token: alloc=998 update=998 → correct output
+        //   - Replay token: replayIdx=998 (all consumed) → garbage output
+        //   SwapHidden() rotates HiddenA/HiddenB buffer references between tokens,
+        //   but cached descriptor sets hold stale VkBuffer handles from prior token.
+        // Fix requires one of:
+        //   1) Eliminate SwapHidden; use explicit ping-pong with per-step buffer choice
+        //   2) Include VkBuffer handle in replay key so mismatch invalidates cache
+        //   3) Ensure even swap count per layer so token-boundary state is identical
         if (false && isDecode && !_ops.DescriptorCacheEnabled)
             _ops.DescriptorCacheEnabled = true;
         else if (!isDecode && _ops.DescriptorCacheEnabled)

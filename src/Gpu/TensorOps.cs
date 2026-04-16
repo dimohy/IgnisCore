@@ -1806,6 +1806,8 @@ public sealed unsafe class TensorOps : IDisposable
             _dsReplayActive = false;
             _dsReplayRecording = false;
         }
+        ComputePipeline.DiagAllocCount = 0;
+        ComputePipeline.DiagUpdateCount = 0;
     }
 
     /// <summary>
@@ -1981,6 +1983,14 @@ public sealed unsafe class TensorOps : IDisposable
 
         LastDsCacheHits = _dsReplayActive ? ComputePipeline.ReplayIdx : 0;
         LastDsCacheMisses = _dsReplayRecording ? _dsReplayList.Count : 0;
+
+        // Diagnostics: log Allocate/Update call count to detect pairing mismatches
+        if (_dsCacheEnabled && Environment.GetEnvironmentVariable("IGNIS_DSCACHE_DIAG") == "1")
+        {
+            Console.WriteLine($"  [DSCache] mode={(_dsReplayActive ? "replay" : "record")} " +
+                $"alloc={ComputePipeline.DiagAllocCount} update={ComputePipeline.DiagUpdateCount} " +
+                $"replayIdx={ComputePipeline.ReplayIdx} listCount={_dsReplayList.Count}");
+        }
 
         // Disable replay state after batch
         ComputePipeline.ReplayActive = false;
