@@ -15,7 +15,7 @@ public sealed class CliOptions
     public int TopK { get; set; } = 40;
     public float TopP { get; set; } = 0.9f;
     public float RepetitionPenalty { get; set; } = 1.3f;
-    public bool UseTurboQuant { get; set; } = true;
+    public bool UseTurboQuant { get; set; } = false;
     public int TqMseBitWidth { get; set; } = 4;
     public KvRotationMode KvRotate { get; set; } = KvRotationMode.Planar;
     public bool NoCoopMat { get; set; }
@@ -70,6 +70,9 @@ public sealed class CliOptions
                     break;
                 case "--no-turbo-quant":
                     opts.UseTurboQuant = false;
+                    break;
+                case "--turbo-quant":
+                    opts.UseTurboQuant = true;
                     break;
                 case "--no-coopmat":
                     opts.NoCoopMat = true;
@@ -150,7 +153,8 @@ public sealed class CliOptions
               --top-k <int>           Top-K sampling (default: 40)
               --top-p <float>         Top-P (nucleus) sampling (default: 0.9)
               --rep-penalty <float>   Repetition penalty (default: 1.3)
-              --no-turbo-quant        Disable TurboQuant KV cache compression
+              --turbo-quant           Enable TurboQuant KV cache compression (default: off)
+              --no-turbo-quant        Disable TurboQuant KV cache compression (default)
               --no-coopmat            Disable CooperativeMatrix GEMM
               --tq-bits <int>         TurboQuant MSE bit width (default: 4)
               --kv-rotate <mode>      Rotation mode: wht, planar, isofast (default), isofull
