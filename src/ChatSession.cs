@@ -163,6 +163,11 @@ public sealed class ChatSession : IDisposable
             engine.DebugDisablePerLayerInput = true;
         if (Environment.GetEnvironmentVariable("IGNIS_NO_PERLAYER_DECODE") == "1")
             engine.DebugDisablePerLayerInputDecode = true;
+        if (Environment.GetEnvironmentVariable("IGNIS_NO_ATTN") == "1")
+        {
+            engine.DebugDisableAttention = true;
+            Console.Write("[no-attn] ");
+        }
         if (int.TryParse(Environment.GetEnvironmentVariable("IGNIS_MAX_LAYERS"), out int maxLayers))
             engine.MaxLayersDebug = maxLayers;
         if (Environment.GetEnvironmentVariable("IGNIS_SLOW_DECODE") == "1")
