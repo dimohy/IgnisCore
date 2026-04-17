@@ -21,9 +21,10 @@ public sealed class TurboQuantKvCache : IDisposable
     private readonly int[] _layerToCache;
     private readonly bool[] _isSharedLayer;
     private readonly bool[] _isSwaLayer;              // SWA layers skip TQ (use FP32)
+    private readonly bool _fp16Temp;                  // FP16 decode output (halves BW)
     private bool _disposed;
 
-    // Temporary FP32 output buffers for GPU decode (shared across layers)
+    // Temporary decode output buffers (FP32 or FP16 depending on _fp16Temp)
     private DecodeOutputBuffers _tempSliding;
     private DecodeOutputBuffers _tempFull;
 
@@ -45,10 +46,12 @@ public sealed class TurboQuantKvCache : IDisposable
         int mseBitWidth = 4, bool qjlEnabled = false,
         int[]? headDimPerLayer = null, string[]? layerTypes = null,
         KvRotationMode rotationMode = KvRotationMode.IsoFast,
-        int seed = 42)
+        int seed = 42,
+        bool fp16Temp = false)
     {
         _ops = ops;
         _bufferManager = ops.BufferManager;
+        _fp16Temp = fp16Temp;
         NumLayers = numHiddenLayers;
         MseBitWidth = mseBitWidth;
         QjlEnabled = qjlEnabled;
@@ -150,6 +153,9 @@ public sealed class TurboQuantKvCache : IDisposable
             _tempFull = AllocateDecodeBuffers(numKvHeads, globalHeadDim, maxSeqLen);
     }
 
+    /// <summary>Whether TQ decode writes FP16 into the shared temp buffers.</summary>
+    public bool Fp16Temp => _fp16Temp;
+
     /// <summary>Whether a layer is shared (reuses another layer's KV cache).</summary>
     public bool IsSharedLayer(int layer) => _isSharedLayer[layer];
 
@@ -236,18 +242,20 @@ public sealed class TurboQuantKvCache : IDisposable
         bool isFull = dim != (uint)_tqContexts[0].Dim;
         var temp = isFull ? _tempFull : _tempSliding;
 
+        int elemSize = _fp16Temp ? sizeof(ushort) : sizeof(float);
+        ulong tempCacheSize = (ulong)(numHeads * maxSeq * dim * (uint)elemSize);
+
         // Decode K and V using single TqDecode shader per head
         DecodeAllHeads(cache.KBuffer, tq, temp.KOutput,
             numHeads, kvLen, dim, maxSeq, cache.CompUintPerVec, cache.CompressedSize,
-            (ulong)(numHeads * maxSeq * dim * sizeof(float)));
+            tempCacheSize);
 
         // V decode writes VOutput, independent of K decode (KOutput)
         DecodeAllHeads(cache.VBuffer, tq, temp.VOutput,
             numHeads, kvLen, dim, maxSeq, cache.CompUintPerVec, cache.CompressedSize,
-            (ulong)(numHeads * maxSeq * dim * sizeof(float)));
+            tempCacheSize);
 
-        ulong fp32CacheSize = (ulong)(numHeads * maxSeq * dim * sizeof(float));
-        return (temp.KOutput, temp.VOutput, numHeads, dim, maxSeq, fp32CacheSize);
+        return (temp.KOutput, temp.VOutput, numHeads, dim, maxSeq, tempCacheSize);
     }
 
     public (uint NumKvHeads, uint HeadDim, uint MaxSeqLen, ulong CompressedSize)
@@ -342,21 +350,35 @@ public sealed class TurboQuantKvCache : IDisposable
 
             ulong rotSize = (ulong)(tq.RotBufFloatCount * sizeof(float));
             uint rotModeVal = (uint)tq.RotationMode;
-            _ops.TqDecode(compressedBuf, tq.GpuCentroids, output,
-                tq.GpuRotParams,
-                kvLen, dim, mseBitWidth, qjlEnabled,
-                compUintPerVec, mseUintOffset, qjlUintOffset,
-                numCentroids, baseUintOffset, outputBaseFloat,
-                compBufSize, codebookSize, outputSize, rotSize,
-                rotModeVal);
+            if (_fp16Temp)
+            {
+                _ops.TqDecodeFp16(compressedBuf, tq.GpuCentroids, output,
+                    tq.GpuRotParams,
+                    kvLen, dim, mseBitWidth, qjlEnabled,
+                    compUintPerVec, mseUintOffset, qjlUintOffset,
+                    numCentroids, baseUintOffset, outputBaseFloat,
+                    compBufSize, codebookSize, outputSize, rotSize,
+                    rotModeVal);
+            }
+            else
+            {
+                _ops.TqDecode(compressedBuf, tq.GpuCentroids, output,
+                    tq.GpuRotParams,
+                    kvLen, dim, mseBitWidth, qjlEnabled,
+                    compUintPerVec, mseUintOffset, qjlUintOffset,
+                    numCentroids, baseUintOffset, outputBaseFloat,
+                    compBufSize, codebookSize, outputSize, rotSize,
+                    rotModeVal);
+            }
         }
     }
 
     private DecodeOutputBuffers AllocateDecodeBuffers(int numKvHeads, int headDim, int maxSeqLen)
     {
-        ulong fp32CacheSize = (ulong)(numKvHeads * maxSeqLen * headDim * sizeof(float));
-        var (k, km) = _bufferManager.CreateDeviceBuffer(fp32CacheSize);
-        var (v, vm) = _bufferManager.CreateDeviceBuffer(fp32CacheSize);
+        int elemSize = _fp16Temp ? sizeof(ushort) : sizeof(float);
+        ulong cacheSize = (ulong)(numKvHeads * maxSeqLen * headDim * elemSize);
+        var (k, km) = _bufferManager.CreateDeviceBuffer(cacheSize);
+        var (v, vm) = _bufferManager.CreateDeviceBuffer(cacheSize);
         return new DecodeOutputBuffers(k, km, v, vm);
     }
 

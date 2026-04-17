@@ -1,0 +1,176 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Same as tq_decode.comp but writes output as float16_t (halves temp-buffer bandwidth).
+// One workgroup (256 threads) per vector.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer CompressedBuf { uint compressed[]; };
+layout(set = 0, binding = 1) readonly buffer CodebookBuf { float codebook[]; };
+layout(set = 0, binding = 2) writeonly buffer OutputBuf { float16_t output_data[]; };
+layout(set = 0, binding = 3) readonly buffer RotParamsBuf { float rot_params[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numVecs;
+    uint dim;
+    uint mseBitWidth;
+    uint qjlEnabled;
+    uint compUintStride;
+    uint mseUintOffset;
+    uint qjlUintOffset;
+    uint numCentroids;
+    uint baseUintOffset;
+    uint outputBaseFloat;  // element index (half-units), not bytes
+    uint rotMode;
+};
+
+shared float s_vec[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint vecIdx = gl_WorkGroupID.x;
+    if (vecIdx >= numVecs) return;
+
+    uint elemPerThread = (dim + 255u) / 256u;
+    uint vecBase = baseUintOffset + vecIdx * compUintStride;
+
+    float l2Norm = uintBitsToFloat(compressed[vecBase]);
+    float residualNorm = qjlEnabled != 0 ? uintBitsToFloat(compressed[vecBase + 1]) : 0.0;
+
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint coordIdx = tid + e * 256u;
+        if (coordIdx < dim) {
+            uint mseBitOffset = coordIdx * mseBitWidth;
+            uint mseUintIdx = mseBitOffset / 32u;
+            uint mseBitInUint = mseBitOffset % 32u;
+            uint mseBase = vecBase + mseUintOffset;
+
+            uint rawVal = compressed[mseBase + mseUintIdx] >> mseBitInUint;
+            if (mseBitInUint + mseBitWidth > 32u) {
+                rawVal |= compressed[mseBase + mseUintIdx + 1u] << (32u - mseBitInUint);
+            }
+            uint idx = rawVal & ((1u << mseBitWidth) - 1u);
+
+            float centroidVal = codebook[min(idx, numCentroids - 1u)];
+
+            if (qjlEnabled != 0) {
+                uint qjlBase = vecBase + qjlUintOffset;
+                uint qjlUintIdx = coordIdx / 32u;
+                uint qjlBitInUint = coordIdx % 32u;
+                uint signBit = (compressed[qjlBase + qjlUintIdx] >> qjlBitInUint) & 1u;
+                float sign = signBit != 0 ? 1.0 : -1.0;
+                float qjlScale = residualNorm * 0.7978845608 / sqrt(float(dim));
+                centroidVal += sign * qjlScale;
+            }
+
+            s_vec[coordIdx] = centroidVal * l2Norm;
+        }
+    }
+    barrier();
+
+    if (rotMode == 0u) {
+        for (uint len = 1u; len < dim; len <<= 1u) {
+            for (uint e = 0; e < elemPerThread; e++) {
+                uint idx = tid + e * 256u;
+                if (idx < dim / 2u) {
+                    uint block = idx / len;
+                    uint j = idx % len;
+                    uint i0 = block * 2u * len + j;
+                    uint i1 = i0 + len;
+                    float u = s_vec[i0];
+                    float v = s_vec[i1];
+                    s_vec[i0] = u + v;
+                    s_vec[i1] = u - v;
+                }
+            }
+            barrier();
+        }
+        float invD = 1.0 / float(dim);
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint coordIdx = tid + e * 256u;
+            if (coordIdx < dim) {
+                s_vec[coordIdx] *= invD;
+            }
+        }
+        barrier();
+    } else if (rotMode == 1u) {
+        uint numPairs = dim / 2u;
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint pIdx = tid + e * 256u;
+            if (pIdx < numPairs) {
+                uint base2 = pIdx * 2u;
+                float x = s_vec[base2];
+                float y = s_vec[base2 + 1u];
+                float c = rot_params[pIdx * 2u];
+                float s = rot_params[pIdx * 2u + 1u];
+                s_vec[base2]      =  c * x + s * y;
+                s_vec[base2 + 1u] = -s * x + c * y;
+            }
+        }
+        barrier();
+    } else if (rotMode == 2u) {
+        uint numGroups = dim / 4u;
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint gIdx = tid + e * 256u;
+            if (gIdx < numGroups) {
+                uint base4 = gIdx * 4u;
+                vec4 v = vec4(s_vec[base4], s_vec[base4 + 1u],
+                              s_vec[base4 + 2u], s_vec[base4 + 3u]);
+                uint rOff = gIdx * 4u;
+                vec4 qLc = vec4(rot_params[rOff], -rot_params[rOff + 1u],
+                                -rot_params[rOff + 2u], -rot_params[rOff + 3u]);
+                vec4 res;
+                res.x = qLc.x*v.x - qLc.y*v.y - qLc.z*v.z - qLc.w*v.w;
+                res.y = qLc.x*v.y + qLc.y*v.x + qLc.z*v.w - qLc.w*v.z;
+                res.z = qLc.x*v.z - qLc.y*v.w + qLc.z*v.x + qLc.w*v.y;
+                res.w = qLc.x*v.w + qLc.y*v.z - qLc.z*v.y + qLc.w*v.x;
+                s_vec[base4]      = res.x;
+                s_vec[base4 + 1u] = res.y;
+                s_vec[base4 + 2u] = res.z;
+                s_vec[base4 + 3u] = res.w;
+            }
+        }
+        barrier();
+    } else {
+        uint numGroups = dim / 4u;
+        for (uint e = 0; e < elemPerThread; e++) {
+            uint gIdx = tid + e * 256u;
+            if (gIdx < numGroups) {
+                uint base4 = gIdx * 4u;
+                vec4 v = vec4(s_vec[base4], s_vec[base4 + 1u],
+                              s_vec[base4 + 2u], s_vec[base4 + 3u]);
+                uint rOff = gIdx * 8u;
+                vec4 qLc = vec4(rot_params[rOff], -rot_params[rOff + 1u],
+                                -rot_params[rOff + 2u], -rot_params[rOff + 3u]);
+                vec4 qR = vec4(rot_params[rOff + 4u], rot_params[rOff + 5u],
+                               rot_params[rOff + 6u], rot_params[rOff + 7u]);
+                vec4 t;
+                t.x = qLc.x*v.x - qLc.y*v.y - qLc.z*v.z - qLc.w*v.w;
+                t.y = qLc.x*v.y + qLc.y*v.x + qLc.z*v.w - qLc.w*v.z;
+                t.z = qLc.x*v.z - qLc.y*v.w + qLc.z*v.x + qLc.w*v.y;
+                t.w = qLc.x*v.w + qLc.y*v.z - qLc.z*v.y + qLc.w*v.x;
+                vec4 res;
+                res.x = t.x*qR.x - t.y*qR.y - t.z*qR.z - t.w*qR.w;
+                res.y = t.x*qR.y + t.y*qR.x + t.z*qR.w - t.w*qR.z;
+                res.z = t.x*qR.z - t.y*qR.w + t.z*qR.x + t.w*qR.y;
+                res.w = t.x*qR.w + t.y*qR.z - t.z*qR.y + t.w*qR.x;
+                s_vec[base4]      = res.x;
+                s_vec[base4 + 1u] = res.y;
+                s_vec[base4 + 2u] = res.z;
+                s_vec[base4 + 3u] = res.w;
+            }
+        }
+        barrier();
+    }
+
+    float invSqrtD = 1.0 / sqrt(float(dim));
+
+    for (uint e = 0; e < elemPerThread; e++) {
+        uint coordIdx = tid + e * 256u;
+        if (coordIdx < dim) {
+            output_data[outputBaseFloat + vecIdx * dim + coordIdx] = float16_t(s_vec[coordIdx] * invSqrtD);
+        }
+    }
+}

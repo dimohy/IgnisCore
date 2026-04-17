@@ -182,7 +182,7 @@ public sealed class ChatSession : IDisposable
                 config.NumHiddenLayers, config.NumKvSharedLayers,
                 config.NumKeyValueHeads, config.HeadDim, options.MaxSeqLen,
                 options.TqMseBitWidth, false, hdPerLayer, config.LayerTypes,
-                options.KvRotate);
+                options.KvRotate, seed: 42, fp16Temp: options.KvFp16);
             engine.TqKvCache = tqCache;
             Console.WriteLine("OK");
         }

@@ -1759,6 +1759,47 @@ public sealed unsafe class TensorOps : IDisposable
         }
     }
 
+    /// <summary>
+    /// FP16-output variant of TqDecode: writes decoded vectors as float16_t instead of float.
+    /// Halves temp-buffer bandwidth for full-attention TQ decode path.
+    /// </summary>
+    public void TqDecodeFp16(Buffer compressed, Buffer codebook, Buffer output,
+        Buffer rotParams,
+        uint numVecs, uint dim, uint mseBitWidth, uint qjlEnabled,
+        uint compUintStride, uint mseUintOffset, uint qjlUintOffset,
+        uint numCentroids, uint baseUintOffset, uint outputBaseFloat,
+        ulong compSize, ulong codebookSize, ulong outputSize, ulong rotSize,
+        uint rotMode)
+    {
+        var pipeline = GetOrCreatePipeline("tq_decode_fp16", 4, pushConstantSize: 44);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, compressed, compSize),
+            (1, codebook, codebookSize),
+            (2, output, outputSize),
+            (3, rotParams, rotSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[11];
+        pc[0] = numVecs;
+        pc[1] = dim;
+        pc[2] = mseBitWidth;
+        pc[3] = qjlEnabled;
+        pc[4] = compUintStride;
+        pc[5] = mseUintOffset;
+        pc[6] = qjlUintOffset;
+        pc[7] = numCentroids;
+        pc[8] = baseUintOffset;
+        pc[9] = outputBaseFloat;
+        pc[10] = rotMode;
+        fixed (uint* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 44, numVecs, 1, 1);
+        }
+    }
+
     private ComputePipeline GetOrCreatePipeline(string name, int bindingCount, uint pushConstantSize = 4)
     {
         if (_pipelines.TryGetValue(name, out var existing))

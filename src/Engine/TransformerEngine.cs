@@ -1127,12 +1127,13 @@ public sealed unsafe class TransformerEngine : IDisposable
             var dec = TqKvCache.DecompressForAttention(layer, kvLenDec);
             if (dec.HasValue)
             {
-                // Full attention layer: use TQ-decompressed KV + sharpening (always FP32)
+                // Full attention layer: use TQ-decompressed KV + sharpening
                 kCacheAttn = dec.Value.KBuf;
                 vCacheAttn = dec.Value.VBuf;
                 maxSeqAttn = dec.Value.MaxSeqLen;
                 cacheSizeAttn = dec.Value.CacheSize;
                 useTqSharpening = true;
+                attnKvIsFp16 = TqKvCache.Fp16Temp;
             }
             else
             {
