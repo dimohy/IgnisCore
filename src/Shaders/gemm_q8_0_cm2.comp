@@ -43,7 +43,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (constant_id = 0) const uint BM = 128;
 layout (constant_id = 1) const uint BN = 256;
-layout (constant_id = 2) const uint BK = 32; // Q8_0 block size (QUANT_K)
+layout (constant_id = 2) const uint BK = 128; // K tile (multiple of Q8_0 block size QUANT_K=32)
 
 layout (constant_id = 3) const bool enable_smaller_matrices = false;
 const uint BNover2 = enable_smaller_matrices ? (BN / 2) : BN;
