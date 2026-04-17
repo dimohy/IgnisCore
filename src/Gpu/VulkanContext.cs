@@ -18,6 +18,7 @@ public sealed unsafe class VulkanContext : IDisposable
     private bool _disposed;
     private bool _cooperativeMatrixSupported;
     private bool _nativeBf16CooperativeMatrixSupported;
+    private bool _nvCoopMat2Supported;
     private CooperativeMatrixPropertiesKHR[] _cooperativeMatrixProperties = [];
 
     public Vk Vk => _vk;
@@ -29,6 +30,7 @@ public sealed unsafe class VulkanContext : IDisposable
     public uint ComputeQueueFamilyIndex => _computeQueueFamilyIndex;
     public bool CooperativeMatrixSupported => _cooperativeMatrixSupported;
     public bool NativeBf16CooperativeMatrixSupported => _nativeBf16CooperativeMatrixSupported;
+    public bool NvCoopMat2Supported => _nvCoopMat2Supported;
     public ReadOnlySpan<CooperativeMatrixPropertiesKHR> CooperativeMatrixProperties => _cooperativeMatrixProperties;
 
     public void DisableCooperativeMatrix() => _cooperativeMatrixSupported = false;
@@ -228,7 +230,10 @@ public sealed unsafe class VulkanContext : IDisposable
                 if (name == "VK_KHR_cooperative_matrix")
                 {
                     found = true;
-                    break;
+                }
+                else if (name == "VK_NV_cooperative_matrix2")
+                {
+                    _nvCoopMat2Supported = true;
                 }
             }
         }
@@ -319,6 +324,32 @@ public sealed unsafe class VulkanContext : IDisposable
         {
             Marshal.FreeHGlobal(funcNamePtr);
         }
+
+        // Check NV_cooperative_matrix2 feature set (requires VK_NV_cooperative_matrix2)
+        if (_nvCoopMat2Supported)
+        {
+            var nv2Features = new PhysicalDeviceCooperativeMatrix2FeaturesNV
+            {
+                SType = StructureType.PhysicalDeviceCooperativeMatrix2FeaturesNV,
+            };
+            var f2 = new PhysicalDeviceFeatures2
+            {
+                SType = StructureType.PhysicalDeviceFeatures2,
+                PNext = &nv2Features,
+            };
+            _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &f2);
+            if (!nv2Features.CooperativeMatrixWorkgroupScope ||
+                !nv2Features.CooperativeMatrixBlockLoads ||
+                !nv2Features.CooperativeMatrixTensorAddressing)
+            {
+                Console.Error.WriteLine("[Vulkan] VK_NV_cooperative_matrix2: required features not supported, disabling.");
+                _nvCoopMat2Supported = false;
+            }
+            else
+            {
+                Console.Error.WriteLine("[Vulkan] VK_NV_cooperative_matrix2: supported (workgroupScope+blockLoads+tensorAddressing).");
+            }
+        }
     }
 
     private void CreateLogicalDevice()
@@ -359,9 +390,12 @@ public sealed unsafe class VulkanContext : IDisposable
         // Chain cooperative matrix features if supported
         void* pNextChain = &vk13Features;
         PhysicalDeviceCooperativeMatrixFeaturesKHR coopFeatures = default;
-        nint extNamePtr = 0;
+        PhysicalDeviceCooperativeMatrix2FeaturesNV nvCm2Features = default;
+        nint extKhrPtr = 0;
+        nint extNv2Ptr = 0;
         byte** ppExtNames = null;
         uint extCount = 0;
+        byte*[] extNamesArr = new byte*[2];
 
         if (_cooperativeMatrixSupported)
         {
@@ -373,35 +407,54 @@ public sealed unsafe class VulkanContext : IDisposable
             };
             pNextChain = &coopFeatures;
 
-            extNamePtr = Marshal.StringToHGlobalAnsi("VK_KHR_cooperative_matrix");
-            var extNameByte = (byte*)extNamePtr;
-            ppExtNames = &extNameByte;
-            extCount = 1;
-        }
+            extKhrPtr = Marshal.StringToHGlobalAnsi("VK_KHR_cooperative_matrix");
+            extNamesArr[extCount++] = (byte*)extKhrPtr;
 
-        try
-        {
-            var deviceCreateInfo = new DeviceCreateInfo
+            if (_nvCoopMat2Supported)
             {
-                SType = StructureType.DeviceCreateInfo,
-                PNext = pNextChain,
-                QueueCreateInfoCount = 1,
-                PQueueCreateInfos = &queueCreateInfo,
-                EnabledExtensionCount = extCount,
-                PpEnabledExtensionNames = ppExtNames,
-            };
+                nvCm2Features = new PhysicalDeviceCooperativeMatrix2FeaturesNV
+                {
+                    SType = StructureType.PhysicalDeviceCooperativeMatrix2FeaturesNV,
+                    PNext = pNextChain,
+                    CooperativeMatrixWorkgroupScope = true,
+                    CooperativeMatrixBlockLoads = true,
+                    CooperativeMatrixTensorAddressing = true,
+                };
+                pNextChain = &nvCm2Features;
 
-            fixed (Device* pDevice = &_device)
-            {
-                var result = _vk.CreateDevice(_physicalDevice, &deviceCreateInfo, null, pDevice);
-                if (result is not Result.Success)
-                    throw new InvalidOperationException($"Vulkan Logical Device 생성 실패: {result}");
+                extNv2Ptr = Marshal.StringToHGlobalAnsi("VK_NV_cooperative_matrix2");
+                extNamesArr[extCount++] = (byte*)extNv2Ptr;
             }
         }
-        finally
+
+        fixed (byte** ppArr = extNamesArr)
         {
-            if (extNamePtr != 0)
-                Marshal.FreeHGlobal(extNamePtr);
+            ppExtNames = (extCount > 0) ? ppArr : null;
+
+            try
+            {
+                var deviceCreateInfo = new DeviceCreateInfo
+                {
+                    SType = StructureType.DeviceCreateInfo,
+                    PNext = pNextChain,
+                    QueueCreateInfoCount = 1,
+                    PQueueCreateInfos = &queueCreateInfo,
+                    EnabledExtensionCount = extCount,
+                    PpEnabledExtensionNames = ppExtNames,
+                };
+
+                fixed (Device* pDevice = &_device)
+                {
+                    var result = _vk.CreateDevice(_physicalDevice, &deviceCreateInfo, null, pDevice);
+                    if (result is not Result.Success)
+                        throw new InvalidOperationException($"Vulkan Logical Device 생성 실패: {result}");
+                }
+            }
+            finally
+            {
+                if (extKhrPtr != 0) Marshal.FreeHGlobal(extKhrPtr);
+                if (extNv2Ptr != 0) Marshal.FreeHGlobal(extNv2Ptr);
+            }
         }
 
         fixed (Queue* pQueue = &_computeQueue)
