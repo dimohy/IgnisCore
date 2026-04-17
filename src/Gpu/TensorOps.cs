@@ -925,12 +925,19 @@ public sealed unsafe class TensorOps : IDisposable
     /// Flash Attention reading FP16 KV cache (dequantizes on read).
     /// Same algorithm and binding layout as FlashAttentionPrefill.
     /// </summary>
+    /// <summary>
+    /// If true, use the BC=32 variant shader (4x fewer outer-loop iterations/barriers).
+    /// Set via CLI --fa-bc32 for A/B benchmarking.
+    /// </summary>
+    public static bool UseFlashAttnBc32 { get; set; } = false;
+
     public void FlashAttentionPrefillFp16Kv(Buffer q, Buffer kCache, Buffer vCache, Buffer output,
         uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
         float scale, uint slidingWindow, uint posOffset, uint maxSeqLen,
         ulong qSize, ulong kCacheSize, ulong vCacheSize, ulong outputSize)
     {
-        var pipeline = GetOrCreatePipeline("flash_attn_prefill_fp16kv", 4, pushConstantSize: 36);
+        var shaderName = UseFlashAttnBc32 ? "flash_attn_prefill_fp16kv_bc32" : "flash_attn_prefill_fp16kv";
+        var pipeline = GetOrCreatePipeline(shaderName, 4, pushConstantSize: 36);
         var ds = pipeline.AllocateDescriptorSet();
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [

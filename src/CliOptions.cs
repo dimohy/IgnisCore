@@ -33,6 +33,8 @@ public sealed class CliOptions
     public int BenchTg { get; set; } = 128;
     /// <summary>Comma-separated prefill lengths for sweep mode (e.g. "512,2048,4096,8192").</summary>
     public string? BenchPpList { get; set; }
+    /// <summary>Use BC=32 variant of FlashAttn prefill FP16-KV shader (4x fewer outer iterations). Default: true.</summary>
+    public bool FaBc32 { get; set; } = true;
 
     public static CliOptions Parse(string[] args)
     {
@@ -122,6 +124,12 @@ public sealed class CliOptions
                     break;
                 case "--bench-pp-list" when i + 1 < args.Length:
                     opts.BenchPpList = args[++i];
+                    break;
+                case "--fa-bc32":
+                    opts.FaBc32 = true;
+                    break;
+                case "--no-fa-bc32":
+                    opts.FaBc32 = false;
                     break;
                 case "--help":
                     PrintHelp();

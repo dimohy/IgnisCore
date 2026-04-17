@@ -151,6 +151,7 @@ public sealed class ChatSession : IDisposable
 
         Console.Write("  Creating inference engine... ");
         var engine = new TransformerEngine(ops, config, weights, options.MaxSeqLen, kvFp16: options.KvFp16);
+        IgnisCore.Gpu.TensorOps.UseFlashAttnBc32 = options.FaBc32;
         if (Environment.GetEnvironmentVariable("IGNIS_NO_PERLAYER") == "1")
             engine.DebugDisablePerLayerInput = true;
         if (Environment.GetEnvironmentVariable("IGNIS_NO_PERLAYER_DECODE") == "1")
