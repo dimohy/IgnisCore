@@ -1658,8 +1658,8 @@ public sealed unsafe class TensorOps : IDisposable
             (2, c,        sizeC),
         ];
 
-        const uint BM = 64u;
-        const uint BN = 64u;
+        const uint BM = 128u;
+        const uint BN = 256u;
         uint shaderM = N;
         uint shaderN = M;
         uint paddedN = ((shaderN + BN - 1) / BN) * BN;
