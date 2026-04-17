@@ -20,6 +20,7 @@ public sealed class CliOptions
     public KvRotationMode KvRotate { get; set; } = KvRotationMode.Planar;
     public bool NoCoopMat { get; set; }
     public bool NoCm2 { get; set; }
+    public bool FaCm2 { get; set; } = true;
     public bool Cm2Test { get; set; }
     public bool Benchmark { get; set; }
     public bool RawPrompt { get; set; }
@@ -134,6 +135,12 @@ public sealed class CliOptions
                     break;
                 case "--no-cm2":
                     opts.NoCm2 = true;
+                    break;
+                case "--no-fa-cm2":
+                    opts.FaCm2 = false;
+                    break;
+                case "--fa-cm2":
+                    opts.FaCm2 = true;
                     break;
                 case "--fa-bc32":
                     opts.FaBc32 = true;

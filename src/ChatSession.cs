@@ -156,6 +156,9 @@ public sealed class ChatSession : IDisposable
         engine.UseCm2 = !options.NoCm2 && ops.Context.NvCoopMat2Supported;
         if (engine.UseCm2)
             Console.Write("[cm2] ");
+        engine.UseFaCm2 = options.FaCm2 && ops.Context.NvCoopMat2Supported;
+        if (engine.UseFaCm2)
+            Console.Write("[fa-cm2] ");
         if (Environment.GetEnvironmentVariable("IGNIS_NO_PERLAYER") == "1")
             engine.DebugDisablePerLayerInput = true;
         if (Environment.GetEnvironmentVariable("IGNIS_NO_PERLAYER_DECODE") == "1")

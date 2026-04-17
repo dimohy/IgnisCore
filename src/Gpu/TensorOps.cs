@@ -971,6 +971,53 @@ public sealed unsafe class TensorOps : IDisposable
     }
 
     /// <summary>
+    /// FlashAttention Prefill using NVIDIA CoopMat2. Same I/O layout as
+    /// <see cref="FlashAttentionPrefillFp16Kv"/>. k_num=1 only (no split-K) in
+    /// this initial integration — passes a dummy sink binding (not read when
+    /// SINK_ENABLE spec constant is 0).
+    /// </summary>
+    public void FlashAttentionPrefillCm2(Buffer q, Buffer kCache, Buffer vCache, Buffer output,
+        uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
+        float scale, uint slidingWindow, uint posOffset, uint maxSeqLen,
+        ulong qSize, ulong kCacheSize, ulong vCacheSize, ulong outputSize)
+    {
+        // 5 bindings: Q, K, V, O, Sinks (dummy). 40-byte push constants.
+        var pipeline = GetOrCreatePipeline("flash_attn_prefill_cm2", 5, pushConstantSize: 40);
+        var ds = pipeline.AllocateDescriptorSet();
+        // Sinks binding is not read when Flags=0; bind Q as harmless placeholder.
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, q, qSize),
+            (1, kCache, kCacheSize),
+            (2, vCache, vCacheSize),
+            (3, output, outputSize),
+            (4, q, qSize), // dummy sinks
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[40];
+        MemoryMarshal.Write(pc,        numQHeads);
+        MemoryMarshal.Write(pc[4..],   numKvHeads);
+        MemoryMarshal.Write(pc[8..],   qLen);
+        MemoryMarshal.Write(pc[12..],  kvLen);
+        MemoryMarshal.Write(pc[16..],  posOffset);
+        MemoryMarshal.Write(pc[20..],  maxSeqLen);
+        MemoryMarshal.Write(pc[24..],  slidingWindow);
+        MemoryMarshal.Write(pc[28..],  (uint)0);      // split_kv (unused when k_num=1)
+        MemoryMarshal.Write(pc[32..],  (uint)1);      // k_num = 1
+        MemoryMarshal.Write(pc[36..],  scale);
+
+        // Br=16 default. Dispatch grid: (Tr, numQHeads, 1) workgroups.
+        const uint Br = 16;
+        uint Tr = (qLen + Br - 1) / Br;
+
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 40, Tr, numQHeads, 1);
+        }
+    }
+
+    /// <summary>
     /// Split-K decode Flash Attention (qLen=1 only). Splits KV range across <paramref name="splitK"/>
     /// workgroups per head for better GPU occupancy, then reduces partials into final output.
     /// Aux buffer must be at least splitK * numQHeads * (headDim + 2) * sizeof(float) bytes.

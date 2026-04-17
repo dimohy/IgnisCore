@@ -59,6 +59,7 @@ public sealed unsafe class TransformerEngine : IDisposable
     public int DebugReadbackLayer { get; set; } = -1; // -1 = disabled
     public bool DebugDumpNorms { get; set; } = false; // dump hidden state norms per layer
     public bool UseCm2 { get; set; } = false;          // route prefill GEMMs to CoopMat2 Q8_0 path
+    public bool UseFaCm2 { get; set; } = false;        // route prefill FlashAttn to CoopMat2 path
     public TensorOps Ops => _ops;
     public double LastPerLayerCpuMs { get; private set; }
     public double LastDownloadMs { get; private set; }
@@ -1232,7 +1233,13 @@ public sealed unsafe class TransformerEngine : IDisposable
             // Q is in AttnOut [H, S, D] from NormTransposeRoPE.
             // Output to QBuf [S, H, D] (seq-first) — no reverse transpose needed.
             // Note: Gemma models pre-scale Q via query_pre_attn_scalar, so no 1/sqrt(D) needed.
-            if (attnKvIsFp16)
+            bool useFaCm2 = UseFaCm2 && attnKvIsFp16 && seqLen >= 32 && (uint)headDim == 256u;
+            if (useFaCm2)
+                _ops.FlashAttentionPrefillCm2(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf,
+                    numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                    attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                    attnOutBytes, cacheSizeAttn, cacheSizeAttn, qBytes);
+            else if (attnKvIsFp16)
                 _ops.FlashAttentionPrefillFp16Kv(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf,
                     numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
                     attnScaling, slidingWindow, posOffset, maxSeqAttn,
