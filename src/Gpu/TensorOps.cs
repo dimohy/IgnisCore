@@ -893,6 +893,71 @@ public sealed unsafe class TensorOps : IDisposable
     }
 
     /// <summary>
+    /// KV Cache Copy (FP32 -> FP16): converts activations to FP16 while writing
+    /// to halve KV cache memory/bandwidth. Layout identical to KvCacheCopy.
+    /// </summary>
+    public void KvCacheCopyFp16(Buffer src, Buffer dst, uint numHeads, uint seqLen,
+        uint headDim, uint maxSeqLen, uint posOffset, ulong srcSize, ulong dstSize)
+    {
+        var pipeline = GetOrCreatePipeline("kv_cache_copy_fp16", 2, pushConstantSize: 20);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, src, srcSize),
+            (1, dst, dstSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[20];
+        MemoryMarshal.Write(pc, numHeads);
+        MemoryMarshal.Write(pc[4..], seqLen);
+        MemoryMarshal.Write(pc[8..], headDim);
+        MemoryMarshal.Write(pc[12..], maxSeqLen);
+        MemoryMarshal.Write(pc[16..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            uint total = numHeads * seqLen * headDim;
+            DispatchCompute(pipeline, ds, pPC, 20, (total + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Flash Attention reading FP16 KV cache (dequantizes on read).
+    /// Same algorithm and binding layout as FlashAttentionPrefill.
+    /// </summary>
+    public void FlashAttentionPrefillFp16Kv(Buffer q, Buffer kCache, Buffer vCache, Buffer output,
+        uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
+        float scale, uint slidingWindow, uint posOffset, uint maxSeqLen,
+        ulong qSize, ulong kCacheSize, ulong vCacheSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("flash_attn_prefill_fp16kv", 4, pushConstantSize: 36);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, q, qSize),
+            (1, kCache, kCacheSize),
+            (2, vCache, vCacheSize),
+            (3, output, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[36];
+        MemoryMarshal.Write(pc, numQHeads);
+        MemoryMarshal.Write(pc[4..], numKvHeads);
+        MemoryMarshal.Write(pc[8..], qLen);
+        MemoryMarshal.Write(pc[12..], kvLen);
+        MemoryMarshal.Write(pc[16..], headDim);
+        MemoryMarshal.Write(pc[20..], scale);
+        MemoryMarshal.Write(pc[24..], slidingWindow);
+        MemoryMarshal.Write(pc[28..], posOffset);
+        MemoryMarshal.Write(pc[32..], maxSeqLen);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 36, numQHeads * qLen, 1, 1);
+        }
+    }
+
+    /// <summary>
     /// GEMM with transposed B: C = A × B^T.
     /// A: [M, K], B: [N, K] (row-major), C: [M, N]
     /// LLM의 가중치 행렬은 [out_dim, in_dim] 형태이므로 TransB가 필요.

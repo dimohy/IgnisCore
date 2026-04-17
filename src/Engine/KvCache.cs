@@ -19,6 +19,8 @@ public sealed class KvCache : IDisposable
 
     public int NumLayers { get; }
     public int CurrentPosition { get; private set; }
+    /// <summary>True if KV cache buffers store FP16 (uint16) per element.</summary>
+    public bool UseFp16 { get; }
 
     /// <param name="numHiddenLayers">전체 레이어 수</param>
     /// <param name="numKvSharedLayers">KV를 공유하는 마지막 N개 레이어</param>
@@ -27,12 +29,15 @@ public sealed class KvCache : IDisposable
     /// <param name="maxSeqLen">최대 시퀀스 길이</param>
     /// <param name="headDimPerLayer">레이어별 head_dim (sliding vs full)</param>
     /// <param name="layerTypes">레이어 타입 배열 ("sliding_attention" or "full_attention")</param>
+    /// <param name="useFp16">KV cache를 FP16(uint16)로 저장하여 메모리/BW 반감</param>
     public KvCache(BufferManager bufferManager, int numHiddenLayers, int numKvSharedLayers,
         int numKvHeads, int headDim, int maxSeqLen,
-        int[]? headDimPerLayer = null, string[]? layerTypes = null)
+        int[]? headDimPerLayer = null, string[]? layerTypes = null,
+        bool useFp16 = false)
     {
         _bufferManager = bufferManager;
         NumLayers = numHiddenLayers;
+        UseFp16 = useFp16;
 
         int firstShared = numHiddenLayers - numKvSharedLayers;
         _layerToCache = new int[numHiddenLayers];
@@ -63,10 +68,11 @@ public sealed class KvCache : IDisposable
 
         // 비공유 레이어만 버퍼 할당
         _ownCaches = new LayerCache[firstShared];
+        int elemSize = useFp16 ? sizeof(ushort) : sizeof(float);
         for (int i = 0; i < firstShared; i++)
         {
             int hd = headDimPerLayer?[i] ?? headDim;
-            ulong cacheSize = (ulong)(numKvHeads * maxSeqLen * hd * sizeof(float));
+            ulong cacheSize = (ulong)(numKvHeads * maxSeqLen * hd * elemSize);
             var (kBuf, kMem) = bufferManager.CreateDeviceBuffer(cacheSize);
             var (vBuf, vMem) = bufferManager.CreateDeviceBuffer(cacheSize);
             _ownCaches[i] = new LayerCache(kBuf, kMem, vBuf, vMem, (uint)numKvHeads,

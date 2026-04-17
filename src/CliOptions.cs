@@ -25,6 +25,8 @@ public sealed class CliOptions
     public string? ImagePath { get; set; }
     public string? GgufType { get; set; }
     public bool MinimalBarriers { get; set; }
+    /// <summary>Store KV cache as FP16 instead of FP32 (halves KV memory + bandwidth).</summary>
+    public bool KvFp16 { get; set; }
     /// <summary>Benchmark prefill length in tokens (0 = use default prompt).</summary>
     public int BenchPp { get; set; }
     /// <summary>Benchmark decode token count.</summary>
@@ -103,6 +105,9 @@ public sealed class CliOptions
                 case "--minimal-barriers":
                     opts.MinimalBarriers = true;
                     break;
+                case "--kv-fp16":
+                    opts.KvFp16 = true;
+                    break;
                 case "--bench-pp" when i + 1 < args.Length:
                     opts.BenchPp = int.Parse(args[++i]);
                     break;
@@ -147,6 +152,7 @@ public sealed class CliOptions
               --tq-bits <int>         TurboQuant MSE bit width (default: 4)
               --kv-rotate <mode>      Rotation mode: wht, planar, isofast (default), isofull
               --benchmark             Run performance benchmark and exit
+              --kv-fp16               Store KV cache as FP16 (halves KV bandwidth)
               --bench-pp <int>        Benchmark prefill length in tokens (synthesized)
               --bench-tg <int>        Benchmark decode token count (default: 128)
               --raw                   Raw prompt mode (no chat template)

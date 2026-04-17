@@ -25,6 +25,7 @@ public sealed unsafe class TransformerEngine : IDisposable
     private readonly ModelConfig _config;
     private readonly ModelWeights _weights;
     private readonly KvCache _kvCache;
+    private readonly bool _kvFp16;
     private readonly bool _isGptq;
     private readonly string _tensorPrefix;
     private readonly bool _hasPerLayerInput;
@@ -61,7 +62,7 @@ public sealed unsafe class TransformerEngine : IDisposable
     public double LastPerLayerCpuMs { get; private set; }
     public double LastDownloadMs { get; private set; }
 
-    public TransformerEngine(TensorOps ops, ModelConfig config, ModelWeights weights, int maxSeqLen = 2048)
+    public TransformerEngine(TensorOps ops, ModelConfig config, ModelWeights weights, int maxSeqLen = 2048, bool kvFp16 = false)
     {
         _ops = ops;
         _buf = ops.BufferManager;
@@ -106,7 +107,8 @@ public sealed unsafe class TransformerEngine : IDisposable
 
         _kvCache = new KvCache(_buf, config.NumHiddenLayers, config.NumKvSharedLayers,
             config.NumKeyValueHeads, config.HeadDim, maxSeqLen,
-            headDimPerLayer, config.LayerTypes);
+            headDimPerLayer, config.LayerTypes, useFp16: kvFp16);
+        _kvFp16 = kvFp16;
         _scratch = AllocateScratchBuffers(config, maxSeqLen, globalHd);
 
         // Create all-ones buffer for V norm (max head_dim size)
@@ -567,6 +569,18 @@ public sealed unsafe class TransformerEngine : IDisposable
         TqKvCache?.Reset();
     }
 
+    /// <summary>
+    /// Dispatches the FP16 or FP32 KvCacheCopy based on the configured cache dtype.
+    /// </summary>
+    private void KvCacheCopyAdaptive(Buffer src, Buffer dst, uint numHeads, uint seqLen,
+        uint headDim, uint maxSeqLen, uint posOffset, ulong srcSize, ulong dstSize)
+    {
+        if (_kvFp16)
+            _ops.KvCacheCopyFp16(src, dst, numHeads, seqLen, headDim, maxSeqLen, posOffset, srcSize, dstSize);
+        else
+            _ops.KvCacheCopy(src, dst, numHeads, seqLen, headDim, maxSeqLen, posOffset, srcSize, dstSize);
+    }
+
     // ─── Internal Implementation ───
 
     /// <summary>
@@ -976,8 +990,9 @@ public sealed unsafe class TransformerEngine : IDisposable
             var kNorm = _weights.GetTensor($"{prefix}.self_attn.k_norm.weight");
             var (kC, vC, _, _, maxSeqC, cacheSizeC) = _kvCache.GetLayerCache(layer);
 
-            // Fused decode path: NormRoPE writes directly to KV cache (saves 2 dispatches + 1 barrier)
-            bool fuseKvNormCache = seqLen == 1 && !DebugForceSlowDecode && TqKvCache is null;
+            // Fused decode path: NormRoPE writes directly to KV cache (saves 2 dispatches + 1 barrier).
+            // Disabled when KV cache is FP16 (fused shader writes FP32 only).
+            bool fuseKvNormCache = seqLen == 1 && !DebugForceSlowDecode && TqKvCache is null && !_kvFp16;
 
             // B4 barrier covers all Q/K/V projections (merged with B3 for fused path)
             if (!fuseAttnNorm)
@@ -1032,9 +1047,9 @@ public sealed unsafe class TransformerEngine : IDisposable
                     kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
 
                 _ops.InsertBarrier(); // B5: K/V after norm/RoPE
-                _ops.KvCacheCopy(_scratch.KBuf, kC, numKvHeads, seqLen,
+                KvCacheCopyAdaptive(_scratch.KBuf, kC, numKvHeads, seqLen,
                     (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
-                _ops.KvCacheCopy(_scratch.VBuf, vC, numKvHeads, seqLen,
+                KvCacheCopyAdaptive(_scratch.VBuf, vC, numKvHeads, seqLen,
                     (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
 
                 TqKvCache!.WriteKV(_scratch.KBuf, _scratch.VBuf, layer,
@@ -1064,9 +1079,9 @@ public sealed unsafe class TransformerEngine : IDisposable
                     kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
 
                 _ops.InsertBarrier(); // B5: K/V after fused transpose
-                _ops.KvCacheCopy(_scratch.GateBuf, kC, numKvHeads, seqLen,
+                KvCacheCopyAdaptive(_scratch.GateBuf, kC, numKvHeads, seqLen,
                     (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
-                _ops.KvCacheCopy(_scratch.UpBuf, vC, numKvHeads, seqLen,
+                KvCacheCopyAdaptive(_scratch.UpBuf, vC, numKvHeads, seqLen,
                     (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
             }
             else
@@ -1092,9 +1107,9 @@ public sealed unsafe class TransformerEngine : IDisposable
                     kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
 
                 _ops.InsertBarrier(); // B5
-                _ops.KvCacheCopy(_scratch.KBuf, kC, numKvHeads, seqLen,
+                KvCacheCopyAdaptive(_scratch.KBuf, kC, numKvHeads, seqLen,
                     (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
-                _ops.KvCacheCopy(_scratch.VBuf, vC, numKvHeads, seqLen,
+                KvCacheCopyAdaptive(_scratch.VBuf, vC, numKvHeads, seqLen,
                     (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
             }
         }
@@ -1104,6 +1119,7 @@ public sealed unsafe class TransformerEngine : IDisposable
         uint maxSeqAttn;
         ulong cacheSizeAttn;
         bool useTqSharpening = false;
+        bool attnKvIsFp16 = false;
         if (TqKvCache is not null && seqLen == 1)
         {
             // Decode: use TQ decompressed for full-attention, standard for SWA
@@ -1111,7 +1127,7 @@ public sealed unsafe class TransformerEngine : IDisposable
             var dec = TqKvCache.DecompressForAttention(layer, kvLenDec);
             if (dec.HasValue)
             {
-                // Full attention layer: use TQ-decompressed KV + sharpening
+                // Full attention layer: use TQ-decompressed KV + sharpening (always FP32)
                 kCacheAttn = dec.Value.KBuf;
                 vCacheAttn = dec.Value.VBuf;
                 maxSeqAttn = dec.Value.MaxSeqLen;
@@ -1120,22 +1136,24 @@ public sealed unsafe class TransformerEngine : IDisposable
             }
             else
             {
-                // SWA layer: use standard FP32 KV cache
+                // SWA layer: use main KV cache (FP32 or FP16)
                 var lc = _kvCache.GetLayerCache(layer);
                 kCacheAttn = lc.Item1;
                 vCacheAttn = lc.Item2;
                 maxSeqAttn = lc.Item5;
                 cacheSizeAttn = lc.Item6;
+                attnKvIsFp16 = _kvFp16;
             }
         }
         else
         {
-            // Prefill or no TQ: use standard FP32 KV cache (deferred quantization)
+            // Prefill or no TQ: use main KV cache (FP32 or FP16)
             var lc = _kvCache.GetLayerCache(layer);
             kCacheAttn = lc.Item1;
             vCacheAttn = lc.Item2;
             maxSeqAttn = lc.Item5;
             cacheSizeAttn = lc.Item6;
+            attnKvIsFp16 = _kvFp16;
         }
         uint kvLen = posOffset + seqLen;
         ulong scoresBytes = (ulong)(numQHeads * seqLen * kvLen * sizeof(float));
@@ -1157,10 +1175,16 @@ public sealed unsafe class TransformerEngine : IDisposable
             // Decode via FlashAttentionPrefill(qLen=1) — constant shared memory,
             // works for any kvLen (unlike fused_attention_decode which capped at 2048).
             // Q is in QBuf [H,1,D] = [H,D]; output to AttnOut [1,H,D] = [H,D]. Same layout.
-            _ops.FlashAttentionPrefill(_scratch.QBuf, kCacheAttn, vCacheAttn, _scratch.AttnOut,
-                numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
-                attnScaling, slidingWindow, posOffset, maxSeqAttn,
-                qBytes, cacheSizeAttn, cacheSizeAttn, attnOutBytes);
+            if (attnKvIsFp16)
+                _ops.FlashAttentionPrefillFp16Kv(_scratch.QBuf, kCacheAttn, vCacheAttn, _scratch.AttnOut,
+                    numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                    attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                    qBytes, cacheSizeAttn, cacheSizeAttn, attnOutBytes);
+            else
+                _ops.FlashAttentionPrefill(_scratch.QBuf, kCacheAttn, vCacheAttn, _scratch.AttnOut,
+                    numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                    attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                    qBytes, cacheSizeAttn, cacheSizeAttn, attnOutBytes);
         }
         else if (fusePrefillTranspose)
         {
@@ -1168,10 +1192,16 @@ public sealed unsafe class TransformerEngine : IDisposable
             // Q is in AttnOut [H, S, D] from NormTransposeRoPE.
             // Output to QBuf [S, H, D] (seq-first) — no reverse transpose needed.
             // Note: Gemma models pre-scale Q via query_pre_attn_scalar, so no 1/sqrt(D) needed.
-            _ops.FlashAttentionPrefill(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf,
-                numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
-                attnScaling, slidingWindow, posOffset, maxSeqAttn,
-                attnOutBytes, cacheSizeAttn, cacheSizeAttn, qBytes);
+            if (attnKvIsFp16)
+                _ops.FlashAttentionPrefillFp16Kv(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf,
+                    numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                    attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                    attnOutBytes, cacheSizeAttn, cacheSizeAttn, qBytes);
+            else
+                _ops.FlashAttentionPrefill(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf,
+                    numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                    attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                    attnOutBytes, cacheSizeAttn, cacheSizeAttn, qBytes);
         }
         else
         {

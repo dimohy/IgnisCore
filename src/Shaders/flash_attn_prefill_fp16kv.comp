@@ -1,0 +1,120 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Flash Attention (FP16 KV variant): same algorithm as flash_attn_prefill.comp,
+// but K/V caches are stored as float16 instead of float32 — halves memory traffic.
+//
+// Q: [numQHeads, qLen, headDim]         float32
+// K: [numKvHeads, maxSeqLen, headDim]   float16
+// V: [numKvHeads, maxSeqLen, headDim]   float16
+// O: [qLen, numQHeads, headDim]         float32
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float     Q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float16_t K[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { float16_t V[]; };
+layout(set = 0, binding = 3) writeonly buffer OBuf { float O[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numQHeads;
+    uint numKvHeads;
+    uint qLen;
+    uint kvLen;
+    uint headDim;
+    float scale;
+    uint slidingWindow;
+    uint posOffset;
+    uint maxSeqLen;
+};
+
+#define BC 8
+#define SG_SIZE 32
+
+shared float s_q[512];
+shared float s_scores[BC];
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint h = wg / qLen;
+    uint q = wg % qLen;
+    if (h >= numQHeads) return;
+
+    uint kv_h = h * numKvHeads / numQHeads;
+    uint tid = gl_LocalInvocationIndex;
+    uint sg_id = gl_SubgroupID;
+    uint sg_lane = gl_SubgroupInvocationID;
+
+    uint dpt = headDim / 256;
+    uint d_out = tid * dpt;
+    uint dps = headDim / SG_SIZE;
+
+    uint q_base = h * qLen * headDim + q * headDim;
+    if (tid < headDim) s_q[tid] = Q[q_base + tid];
+    if (dpt > 1 && tid + 256 < headDim) s_q[tid + 256] = Q[q_base + tid + 256];
+    barrier();
+
+    float m_val = -1.0e30;
+    float l_val = 0.0;
+    float o0 = 0.0;
+    float o1 = 0.0;
+
+    uint q_pos = posOffset + q;
+    uint kv_end = min(kvLen, q_pos + 1);
+    uint kv_start = 0;
+    if (slidingWindow > 0 && q_pos >= slidingWindow) {
+        kv_start = q_pos - slidingWindow;
+    }
+
+    for (uint kv_block = kv_start; kv_block < kv_end; kv_block += BC) {
+        uint block_end = min(kv_block + BC, kv_end);
+        uint block_size = block_end - kv_block;
+
+        float score = -1.0e30;
+        if (sg_id < block_size) {
+            uint kv_pos = kv_block + sg_id;
+            uint k_base = kv_h * maxSeqLen * headDim + kv_pos * headDim;
+
+            float partial = 0.0;
+            for (uint i = 0; i < dps; i++) {
+                uint d = sg_lane * dps + i;
+                partial += s_q[d] * float(K[k_base + d]);
+            }
+            score = subgroupAdd(partial) * scale;
+        }
+
+        if (sg_lane == 0) s_scores[sg_id] = score;
+        barrier();
+
+        float m_block = -1.0e30;
+        for (uint c = 0; c < block_size; c++) {
+            m_block = max(m_block, s_scores[c]);
+        }
+        float m_new = max(m_val, m_block);
+        float alpha = exp(m_val - m_new);
+
+        o0 *= alpha;
+        if (dpt > 1) o1 *= alpha;
+        l_val *= alpha;
+        m_val = m_new;
+
+        for (uint c = 0; c < block_size; c++) {
+            float w = exp(s_scores[c] - m_new);
+            l_val += w;
+            uint kv_pos = kv_block + c;
+            uint v_base = kv_h * maxSeqLen * headDim + kv_pos * headDim;
+            o0 += w * float(V[v_base + d_out]);
+            if (dpt > 1) o1 += w * float(V[v_base + d_out + 1]);
+        }
+
+        barrier();
+    }
+
+    float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+    uint o_base = q * numQHeads * headDim + h * headDim;
+    O[o_base + d_out] = o0 * inv_l;
+    if (dpt > 1) O[o_base + d_out + 1] = o1 * inv_l;
+}
