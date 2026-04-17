@@ -36,9 +36,18 @@ public sealed unsafe class BufferManager : IDisposable
         MemoryRequirements memRequirements;
         _ctx.Vk.GetBufferMemoryRequirements(_ctx.Device, buffer, &memRequirements);
 
+        // If buffer uses SHADER_DEVICE_ADDRESS, allocation must opt in via MemoryAllocateFlagsInfo.
+        bool needsDeviceAddress = (usage & BufferUsageFlags.ShaderDeviceAddressBit) != 0;
+        var flagsInfo = new MemoryAllocateFlagsInfo
+        {
+            SType = StructureType.MemoryAllocateFlagsInfo,
+            Flags = MemoryAllocateFlags.DeviceAddressBit,
+        };
+
         var allocInfo = new MemoryAllocateInfo
         {
             SType = StructureType.MemoryAllocateInfo,
+            PNext = needsDeviceAddress ? &flagsInfo : null,
             AllocationSize = memRequirements.Size,
             MemoryTypeIndex = FindMemoryType(memRequirements.MemoryTypeBits, memoryProperties),
         };
@@ -73,11 +82,14 @@ public sealed unsafe class BufferManager : IDisposable
 
     /// <summary>
     /// Device-local 스토리지 버퍼를 생성한다 (Compute Shader 용).
+    /// ShaderDeviceAddressBit 포함 — GL_NV_cooperative_matrix2 decode funcs는
+    /// buffer_reference 를 통해 A 행렬을 읽으므로 반드시 필요.
     /// </summary>
     public (Silk.NET.Vulkan.Buffer Buffer, DeviceMemory Memory) CreateDeviceBuffer(ulong size) =>
         CreateBuffer(
             size,
-            BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferDstBit | BufferUsageFlags.TransferSrcBit,
+            BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferDstBit |
+                BufferUsageFlags.TransferSrcBit | BufferUsageFlags.ShaderDeviceAddressBit,
             MemoryPropertyFlags.DeviceLocalBit);
 
     /// <summary>

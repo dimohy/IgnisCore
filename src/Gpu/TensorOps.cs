@@ -1536,6 +1536,109 @@ public sealed unsafe class TensorOps : IDisposable
     }
 
     /// <summary>
+    /// Fused RmsNorm (FP32) + FP16 conversion over M rows. Single dispatch; replaces
+    /// separate <see cref="RmsNorm"/> + <see cref="ConvertF32ToF16"/> on the CoopMat2 path.
+    /// </summary>
+    public void RmsNormToF16Batch(Buffer input, Buffer normW, Buffer outputFp16,
+        uint rows, uint dim, float eps,
+        ulong inputSize, ulong normWSize, ulong outputSize)
+    {
+        var pipeline = GetOrCreatePipeline("rmsnorm_to_f16_batch", 3, pushConstantSize: 12);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, normW, normWSize),
+            (2, outputFp16, outputSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[3];
+        pc[0] = dim;
+        pc[1] = rows;
+        pc[2] = BitConverter.SingleToUInt32Bits(eps);
+        fixed (uint* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 12, rows, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Convert an FP32 buffer to an FP16 buffer (element-wise).
+    /// Used to prepare activations for CoopMat2 GEMM which expects FP16 B.
+    /// </summary>
+    public void ConvertF32ToF16(Buffer src, Buffer dst, uint totalElements,
+        ulong srcSize, ulong dstSize)
+    {
+        var pipeline = GetOrCreatePipeline("convert_f32_to_f16", 2, pushConstantSize: 4);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, src, srcSize),
+            (1, dst, dstSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<uint> pc = stackalloc uint[1];
+        pc[0] = totalElements;
+        fixed (uint* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 4, (totalElements + 255) / 256, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// CoopMat2 GEMM: A (FP16 activations [M, K]) × B (Q8_0 weights [N, K])^T = C [M, N].
+    /// Internally, the shader uses the llama.cpp convention (shader_M = weight rows,
+    /// shader_N = seq_len); we swap the dimensions so the public signature matches
+    /// <see cref="GemmQ8_0Mmq"/>.
+    ///
+    /// Requires <c>VK_NV_cooperative_matrix2</c> (checked by caller via
+    /// <c>VulkanContext.NvCoopMat2Supported</c>).
+    /// </summary>
+    public void GemmQ8_0Cm2(Buffer actFp16, Buffer bQ8_0, Buffer c,
+        uint M, uint N, uint K,
+        ulong actFp16Size, ulong sizeBQ8_0, ulong sizeC)
+    {
+        // Shader expects A = weights (shader_M × shader_K in Q8_0) at binding 0,
+        //                B = activations (shader_padded_N × shader_K in FP16) at binding 1,
+        //                D = output (shader_M × shader_N in FP32) at binding 2.
+        // Our public args use (M=seqLen, N=outputDim, K=inputDim) so swap.
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, bQ8_0,    sizeBQ8_0),
+            (1, actFp16,  actFp16Size),
+            (2, c,        sizeC),
+        ];
+
+        const uint BM = 64u;
+        const uint BN = 64u;
+        uint shaderM = N;
+        uint shaderN = M;
+        uint paddedN = ((shaderN + BN - 1) / BN) * BN;
+
+        Span<uint> pc = stackalloc uint[7];
+        pc[0] = shaderM;
+        pc[1] = shaderN;
+        pc[2] = K;
+        pc[3] = K;                 // stride_a: weight row stride in elements (dense)
+        pc[4] = K;                 // stride_b: activation row stride in FP16 elements (dense)
+        pc[5] = shaderM;           // stride_d: output row stride (transposed store)
+        pc[6] = paddedN;
+
+        var pipeline = GetOrCreatePipeline("gemm_q8_0_cm2", 3, pushConstantSize: 28);
+        var ds = pipeline.AllocateDescriptorSet();
+        pipeline.UpdateDescriptorSet(ds, bindings);
+        fixed (uint* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 28,
+                (shaderM + BM - 1) / BM,
+                (shaderN + BN - 1) / BN,
+                1);
+        }
+    }
+
+    /// <summary>
     /// Embedding lookup with Q8_0 table (interleaved padded blocks on GPU).
     /// output[i*dim+j] = dequant_q8_0(table[token_ids[i], j])
     /// </summary>

@@ -1,0 +1,22 @@
+#version 450
+
+// Convert FP32 buffer to FP16 buffer (element-wise).
+// Used to prepare activations for CoopMat2 GEMM which expects FP16 B.
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { float    src_data[]; };
+layout(set = 0, binding = 1)          buffer Dst { float16_t dst_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint total;   // number of elements to convert
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    dst_data[idx] = float16_t(src_data[idx]);
+}

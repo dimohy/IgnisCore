@@ -58,6 +58,7 @@ public sealed unsafe class TransformerEngine : IDisposable
     public bool DebugForceSlowDecode { get; set; } = false; // force prefill path for decode
     public int DebugReadbackLayer { get; set; } = -1; // -1 = disabled
     public bool DebugDumpNorms { get; set; } = false; // dump hidden state norms per layer
+    public bool UseCm2 { get; set; } = false;          // route prefill GEMMs to CoopMat2 Q8_0 path
     public TensorOps Ops => _ops;
     public double LastPerLayerCpuMs { get; private set; }
     public double LastDownloadMs { get; private set; }
@@ -884,13 +885,29 @@ public sealed unsafe class TransformerEngine : IDisposable
                 // Prefill: fused RmsNorm + batch Q8_1 quantize into ActQ8_1 in a single dispatch.
                 // Saves 1 dispatch + 1 barrier (no separate RmsNorm + QuantizeQ8_1Batch).
                 ulong actQ8_1Bytes = (ulong)seqLen * (hiddenSize / 4 + hiddenSize / 32) * sizeof(uint);
-                _ops.RmsNormQuantizeQ8_1Batch(_scratch.HiddenA, inputNorm.Buffer, _scratch.ActQ8_1,
-                    seqLen, hiddenSize, _config.RmsNormEps,
-                    hiddenBytes, inputNorm.ByteSize, actQ8_1Bytes);
-                _ops.InsertBarrier();
-                var qw = _weights.GetTensor($"{prefix}.self_attn.q_proj.weight");
-                _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, qw.Buffer, _scratch.QBuf, seqLen, qDim, hiddenSize,
-                    actQ8_1Bytes, qw.ByteSize, qBytes);
+                bool cm2Q = UseCm2 && seqLen > 32;
+                if (cm2Q)
+                {
+                    // CoopMat2 path: fused RmsNorm+FP16 → ActFp16, then GEMM cm2.
+                    // K/V projections below will reuse ActFp16 (no Q8_1 quantize needed).
+                    _ops.RmsNormToF16Batch(_scratch.HiddenA, inputNorm.Buffer, _scratch.ActFp16,
+                        seqLen, hiddenSize, _config.RmsNormEps,
+                        hiddenBytes, inputNorm.ByteSize, _scratch.ActFp16Size);
+                    _ops.InsertBarrier();
+                    var qw = _weights.GetTensor($"{prefix}.self_attn.q_proj.weight");
+                    _ops.GemmQ8_0Cm2(_scratch.ActFp16, qw.Buffer, _scratch.QBuf, seqLen, qDim, hiddenSize,
+                        _scratch.ActFp16Size, qw.ByteSize, qBytes);
+                }
+                else
+                {
+                    _ops.RmsNormQuantizeQ8_1Batch(_scratch.HiddenA, inputNorm.Buffer, _scratch.ActQ8_1,
+                        seqLen, hiddenSize, _config.RmsNormEps,
+                        hiddenBytes, inputNorm.ByteSize, actQ8_1Bytes);
+                    _ops.InsertBarrier();
+                    var qw = _weights.GetTensor($"{prefix}.self_attn.q_proj.weight");
+                    _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, qw.Buffer, _scratch.QBuf, seqLen, qDim, hiddenSize,
+                        actQ8_1Bytes, qw.ByteSize, qBytes);
+                }
 
                 // DEBUG: read QBuf right after GEMM to catch Q-specific bug
                 if (layer == DebugReadbackLayer && Environment.GetEnvironmentVariable("IGNIS_DUMP_Q_POSTGEMM") is "1")
@@ -969,12 +986,23 @@ public sealed unsafe class TransformerEngine : IDisposable
                 {
                     // Reuse ActQ8_1 from Q quantization (NormOut unchanged, no re-quantize needed)
                     ulong actQ8_1Bytes = (ulong)seqLen * (hiddenSize / 4 + hiddenSize / 32) * sizeof(uint);
+                    bool cm2KV = UseCm2 && seqLen > 32;
                     var kw = _weights.GetTensor($"{prefix}.self_attn.k_proj.weight");
-                    _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, kw.Buffer, _scratch.KBuf, seqLen, kvDim, hiddenSize,
-                        actQ8_1Bytes, kw.ByteSize, kvBytes);
                     var vw = _weights.GetTensor($"{prefix}.self_attn.v_proj.weight");
-                    _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, vw.Buffer, _scratch.VBuf, seqLen, kvDim, hiddenSize,
-                        actQ8_1Bytes, vw.ByteSize, kvBytes);
+                    if (cm2KV)
+                    {
+                        _ops.GemmQ8_0Cm2(_scratch.ActFp16, kw.Buffer, _scratch.KBuf, seqLen, kvDim, hiddenSize,
+                            _scratch.ActFp16Size, kw.ByteSize, kvBytes);
+                        _ops.GemmQ8_0Cm2(_scratch.ActFp16, vw.Buffer, _scratch.VBuf, seqLen, kvDim, hiddenSize,
+                            _scratch.ActFp16Size, vw.ByteSize, kvBytes);
+                    }
+                    else
+                    {
+                        _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, kw.Buffer, _scratch.KBuf, seqLen, kvDim, hiddenSize,
+                            actQ8_1Bytes, kw.ByteSize, kvBytes);
+                        _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, vw.Buffer, _scratch.VBuf, seqLen, kvDim, hiddenSize,
+                            actQ8_1Bytes, vw.ByteSize, kvBytes);
+                    }
                 }
                 else
                 {
@@ -1391,16 +1419,34 @@ public sealed unsafe class TransformerEngine : IDisposable
                 // Prefill: fused RmsNorm + batch Q8_1 quantize (pre-FF norm).
                 // Saves 1 dispatch + 1 barrier vs separate RmsNorm + QuantizeQ8_1Batch.
                 ulong actQ8_1Bytes = (ulong)seqLen * (hiddenSize / 4 + hiddenSize / 32) * sizeof(uint);
-                _ops.RmsNormQuantizeQ8_1Batch(_scratch.HiddenA, preFFNorm.Buffer, _scratch.ActQ8_1,
-                    seqLen, hiddenSize, _config.RmsNormEps,
-                    hiddenBytes, preFFNorm.ByteSize, actQ8_1Bytes);
-                _ops.InsertBarrier();
-                var gw = _weights.GetTensor($"{prefix}.mlp.gate_proj.weight");
-                _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, gw.Buffer, _scratch.GateBuf, seqLen, interSize, hiddenSize,
-                    actQ8_1Bytes, gw.ByteSize, interBytes);
-                var uw = _weights.GetTensor($"{prefix}.mlp.up_proj.weight");
-                _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, uw.Buffer, _scratch.UpBuf, seqLen, interSize, hiddenSize,
-                    actQ8_1Bytes, uw.ByteSize, interBytes);
+                bool cm2FF = UseCm2 && seqLen > 32;
+                if (cm2FF)
+                {
+                    // CoopMat2 path: fused RmsNorm+FP16 → ActFp16, then GEMM cm2.
+                    _ops.RmsNormToF16Batch(_scratch.HiddenA, preFFNorm.Buffer, _scratch.ActFp16,
+                        seqLen, hiddenSize, _config.RmsNormEps,
+                        hiddenBytes, preFFNorm.ByteSize, _scratch.ActFp16Size);
+                    _ops.InsertBarrier();
+                    var gw = _weights.GetTensor($"{prefix}.mlp.gate_proj.weight");
+                    _ops.GemmQ8_0Cm2(_scratch.ActFp16, gw.Buffer, _scratch.GateBuf, seqLen, interSize, hiddenSize,
+                        _scratch.ActFp16Size, gw.ByteSize, interBytes);
+                    var uw = _weights.GetTensor($"{prefix}.mlp.up_proj.weight");
+                    _ops.GemmQ8_0Cm2(_scratch.ActFp16, uw.Buffer, _scratch.UpBuf, seqLen, interSize, hiddenSize,
+                        _scratch.ActFp16Size, uw.ByteSize, interBytes);
+                }
+                else
+                {
+                    _ops.RmsNormQuantizeQ8_1Batch(_scratch.HiddenA, preFFNorm.Buffer, _scratch.ActQ8_1,
+                        seqLen, hiddenSize, _config.RmsNormEps,
+                        hiddenBytes, preFFNorm.ByteSize, actQ8_1Bytes);
+                    _ops.InsertBarrier();
+                    var gw = _weights.GetTensor($"{prefix}.mlp.gate_proj.weight");
+                    _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, gw.Buffer, _scratch.GateBuf, seqLen, interSize, hiddenSize,
+                        actQ8_1Bytes, gw.ByteSize, interBytes);
+                    var uw = _weights.GetTensor($"{prefix}.mlp.up_proj.weight");
+                    _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, uw.Buffer, _scratch.UpBuf, seqLen, interSize, hiddenSize,
+                        actQ8_1Bytes, uw.ByteSize, interBytes);
+                }
             }
             else
             {
@@ -1428,13 +1474,31 @@ public sealed unsafe class TransformerEngine : IDisposable
             // Prefill: fused GeLU×Mul + Q8_1 batch quantize (M-row) → ActQ8_1 in one dispatch.
             // Saves 1 dispatch + 1 barrier vs GeLUMul + QuantizeQ8_1Batch.
             ulong actQ8_1DownBytes = (ulong)seqLen * (interSize / 4 + interSize / 32) * sizeof(uint);
-            _ops.GeLUMulQuantizeQ8_1Batch(_scratch.GateBuf, _scratch.UpBuf, _scratch.ActQ8_1,
-                seqLen, interSize, interBytes, interBytes, actQ8_1DownBytes);
-            _ops.InsertBarrier();
-            var dw = _weights.GetTensor($"{prefix}.mlp.down_proj.weight");
-            _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, dw.Buffer, _scratch.ProjOut,
-                seqLen, hiddenSize, interSize,
-                actQ8_1DownBytes, dw.ByteSize, hiddenBytes);
+            bool cm2Down = UseCm2 && seqLen > 32;
+            if (cm2Down)
+            {
+                // GateBuf = gelu(GateBuf) * UpBuf (FP32 element-wise)
+                _ops.GeLUMul(_scratch.GateBuf, _scratch.UpBuf, _scratch.GateBuf, seqLen * interSize,
+                    interBytes, interBytes, interBytes);
+                _ops.InsertBarrier();
+                _ops.ConvertF32ToF16(_scratch.GateBuf, _scratch.ActFp16, seqLen * interSize,
+                    interBytes, _scratch.ActFp16Size);
+                _ops.InsertBarrier();
+                var dw = _weights.GetTensor($"{prefix}.mlp.down_proj.weight");
+                _ops.GemmQ8_0Cm2(_scratch.ActFp16, dw.Buffer, _scratch.ProjOut,
+                    seqLen, hiddenSize, interSize,
+                    _scratch.ActFp16Size, dw.ByteSize, hiddenBytes);
+            }
+            else
+            {
+                _ops.GeLUMulQuantizeQ8_1Batch(_scratch.GateBuf, _scratch.UpBuf, _scratch.ActQ8_1,
+                    seqLen, interSize, interBytes, interBytes, actQ8_1DownBytes);
+                _ops.InsertBarrier();
+                var dw = _weights.GetTensor($"{prefix}.mlp.down_proj.weight");
+                _ops.GemmQ8_0Mmq(_scratch.ActQ8_1, dw.Buffer, _scratch.ProjOut,
+                    seqLen, hiddenSize, interSize,
+                    actQ8_1DownBytes, dw.ByteSize, hiddenBytes);
+            }
         }
         else
         {
@@ -1737,6 +1801,10 @@ public sealed unsafe class TransformerEngine : IDisposable
         s.ActQ8_1Size = (ulong)maxSeq * (maxActDim / 4 + maxActDim / 32) * sizeof(uint);
         (s.ActQ8_1, s.ActQ8_1Mem) = _buf.CreateDeviceBuffer(s.ActQ8_1Size);
 
+        // FP16 activation scratch for CoopMat2 GEMM. Sized for maxSeq × maxActDim × FP16.
+        s.ActFp16Size = (ulong)maxSeq * maxActDim * sizeof(ushort);
+        (s.ActFp16, s.ActFp16Mem) = _buf.CreateDeviceBuffer(s.ActFp16Size);
+
         // For layer scalar CPU download
         return s;
     }
@@ -1787,6 +1855,8 @@ public sealed unsafe class TransformerEngine : IDisposable
 
         if (_scratch.ActQ8_1.Handle != 0)
             _buf.DestroyBuffer(_scratch.ActQ8_1, _scratch.ActQ8_1Mem);
+        if (_scratch.ActFp16.Handle != 0)
+            _buf.DestroyBuffer(_scratch.ActFp16, _scratch.ActFp16Mem);
     }
 
     private class ScratchBuffers
@@ -1839,6 +1909,11 @@ public sealed unsafe class TransformerEngine : IDisposable
         public Buffer ActQ8_1;       // Q8_1 packed quants + scales
         public DeviceMemory ActQ8_1Mem;
         public ulong ActQ8_1Size;    // allocated size in bytes
+
+        // FP16 activation scratch for CoopMat2 GEMM (gemm_q8_0_cm2)
+        public Buffer ActFp16;
+        public DeviceMemory ActFp16Mem;
+        public ulong ActFp16Size;    // allocated size in bytes (= maxSeq * maxActDim * 2)
     }
 }
 

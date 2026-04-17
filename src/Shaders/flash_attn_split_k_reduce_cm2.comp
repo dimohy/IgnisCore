@@ -1,0 +1,129 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// FlashAttention Split-K Reduce — pairs with flash_attn_prefill_cm2.comp.
+// Combines per-split partial O and per-row (L, M) into the final O tensor.
+//
+// Partial buffer layout produced by the CM2 shader (binding 3 of CM2):
+//   [0                                     .. k_num*qLen*numQHeads*HSV)  : partial O[k_num, qLen, numQHeads, HSV]
+//   [k_num*qLen*numQHeads*HSV              .. + k_num*qLen*numQHeads*2)   : L and M, grouped as
+//                                                                           [split_k][0..qLen*numQHeads) = L,
+//                                                                           [split_k][qLen*numQHeads..2*qLen*numQHeads) = M
+//
+// Output buffer layout (final O): [qLen, numQHeads, HSV] float32.
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+
+layout (binding = 0) readonly  buffer Partial { float partial[]; };
+layout (binding = 1) readonly  buffer Sinks   { float sinks[];   };
+layout (binding = 2) writeonly buffer FinalO  { float outO[];    };
+
+layout (push_constant) uniform parameter {
+    uint qLen;
+    uint numQHeads;
+    uint HSV;
+    uint k_num;
+    uint sinks_enabled;
+} p;
+
+shared float tmpsh[BLOCK_SIZE];
+
+void main() {
+    // WorkGroupID.x : row index in flattened [qLen * numQHeads] space
+    // WorkGroupID.y : tile of HSV (BLOCK_SIZE columns per WG-y)
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.qLen * p.numQHeads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+
+    uint qIdx = row / p.numQHeads;
+    uint head = row % p.numQHeads;
+
+    uint lm_base = p.k_num * p.qLen * p.numQHeads * p.HSV;
+    uint per_split_lm = p.qLen * p.numQHeads * 2;
+
+    // ------------------------------------------------------------
+    // Reduce M across all splits (row-level).
+    // ------------------------------------------------------------
+    float m_max = -1.0 / 0.0;
+    for (uint k = tid; k < p.k_num; k += BLOCK_SIZE) {
+        uint m_idx = lm_base + k * per_split_lm + p.qLen * p.numQHeads + row;
+        m_max = max(m_max, partial[m_idx]);
+    }
+
+    tmpsh[tid] = m_max;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            m_max = max(m_max, tmpsh[tid + s]);
+            tmpsh[tid] = m_max;
+        }
+        barrier();
+    }
+    m_max = tmpsh[0];
+    barrier();
+
+    // ------------------------------------------------------------
+    // Compute combined L = sum_k exp(M_k - m_max) * L_k
+    // ------------------------------------------------------------
+    float L_sum = 0.0;
+    for (uint k = tid; k < p.k_num; k += BLOCK_SIZE) {
+        uint l_idx = lm_base + k * per_split_lm + row;
+        uint m_idx = lm_base + k * per_split_lm + p.qLen * p.numQHeads + row;
+        L_sum += exp(partial[m_idx] - m_max) * partial[l_idx];
+    }
+
+    tmpsh[tid] = L_sum;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            L_sum += tmpsh[tid + s];
+            tmpsh[tid] = L_sum;
+        }
+        barrier();
+    }
+    L_sum = tmpsh[0];
+
+    // Attention sink adjustment
+    float sink = 0.0;
+    float sink_ms_at_max = 1.0;
+    if (p.sinks_enabled != 0) {
+        sink = sinks[head];
+        float ms = 1.0, vs = 1.0;
+        if (sink > m_max) {
+            ms = exp(m_max - sink);
+            sink_ms_at_max = ms;
+        } else {
+            vs = exp(sink - m_max);
+        }
+        L_sum = L_sum * ms + vs;
+    }
+
+    float invL = (L_sum == 0.0) ? 0.0 : (1.0 / L_sum);
+
+    // ------------------------------------------------------------
+    // Combine partial O for this row, column tile [gl_WorkGroupID.y * BLOCK_SIZE ..)
+    // ------------------------------------------------------------
+    uint d = tid + gl_WorkGroupID.y * BLOCK_SIZE;
+    if (d < p.HSV) {
+        float acc = 0.0;
+        [[unroll]] for (uint k = 0; k < p.k_num; ++k) {
+            uint m_idx = lm_base + k * per_split_lm + p.qLen * p.numQHeads + row;
+            uint o_idx = k * (p.qLen * p.numQHeads * p.HSV)
+                       + qIdx * (p.numQHeads * p.HSV) + head * p.HSV + d;
+            acc += exp(partial[m_idx] - m_max) * partial[o_idx];
+        }
+        if (p.sinks_enabled != 0 && sink > m_max) {
+            acc *= sink_ms_at_max;
+        }
+        acc *= invL;
+
+        const float FLT_MAX = uintBitsToFloat(0x7F7FFFFF);
+        acc = clamp(acc, -FLT_MAX, FLT_MAX);
+
+        uint out_idx = qIdx * (p.numQHeads * p.HSV) + head * p.HSV + d;
+        outO[out_idx] = acc;
+    }
+}

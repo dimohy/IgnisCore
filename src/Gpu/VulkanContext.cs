@@ -387,8 +387,18 @@ public sealed unsafe class VulkanContext : IDisposable
             ShaderIntegerDotProduct = true,
         };
 
+        // Enable buffer_device_address (Vulkan 1.2 core) — required by
+        // GL_NV_cooperative_matrix2 `coopMatLoadTensorNV` with decode functions
+        // (decode funcs receive buffer_reference pointers into A matrix).
+        var bdaFeatures = new PhysicalDeviceBufferDeviceAddressFeatures
+        {
+            SType = StructureType.PhysicalDeviceBufferDeviceAddressFeatures,
+            PNext = &vk13Features,
+            BufferDeviceAddress = true,
+        };
+
         // Chain cooperative matrix features if supported
-        void* pNextChain = &vk13Features;
+        void* pNextChain = &bdaFeatures;
         PhysicalDeviceCooperativeMatrixFeaturesKHR coopFeatures = default;
         PhysicalDeviceCooperativeMatrix2FeaturesNV nvCm2Features = default;
         nint extKhrPtr = 0;

@@ -6,6 +6,12 @@ class Program
     {
         var options = CliOptions.Parse(args);
 
+        if (options.Cm2Test)
+        {
+            IgnisCore.Tests.GemmCm2Test.Run();
+            return;
+        }
+
         // Auto-bump MaxSeqLen for long-context benchmarks.
         if (options.Benchmark)
         {

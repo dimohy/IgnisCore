@@ -153,6 +153,9 @@ public sealed class ChatSession : IDisposable
         var engine = new TransformerEngine(ops, config, weights, options.MaxSeqLen, kvFp16: options.KvFp16);
         IgnisCore.Gpu.TensorOps.UseFlashAttnBc32 = options.FaBc32;
         IgnisCore.Gpu.TensorOps.DecodeSplitK = (uint)Math.Max(0, options.FaDecodeSplitK);
+        engine.UseCm2 = !options.NoCm2 && ops.Context.NvCoopMat2Supported;
+        if (engine.UseCm2)
+            Console.Write("[cm2] ");
         if (Environment.GetEnvironmentVariable("IGNIS_NO_PERLAYER") == "1")
             engine.DebugDisablePerLayerInput = true;
         if (Environment.GetEnvironmentVariable("IGNIS_NO_PERLAYER_DECODE") == "1")

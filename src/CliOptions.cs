@@ -19,6 +19,8 @@ public sealed class CliOptions
     public int TqMseBitWidth { get; set; } = 4;
     public KvRotationMode KvRotate { get; set; } = KvRotationMode.Planar;
     public bool NoCoopMat { get; set; }
+    public bool NoCm2 { get; set; }
+    public bool Cm2Test { get; set; }
     public bool Benchmark { get; set; }
     public bool RawPrompt { get; set; }
     public string? Prompt { get; set; }
@@ -126,6 +128,12 @@ public sealed class CliOptions
                     break;
                 case "--bench-pp-list" when i + 1 < args.Length:
                     opts.BenchPpList = args[++i];
+                    break;
+                case "--cm2-test":
+                    opts.Cm2Test = true;
+                    break;
+                case "--no-cm2":
+                    opts.NoCm2 = true;
                     break;
                 case "--fa-bc32":
                     opts.FaBc32 = true;

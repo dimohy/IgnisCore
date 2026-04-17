@@ -1,0 +1,68 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Fused RmsNorm + FP16 conversion (M-row / prefill batch).
+// Replaces [RmsNorm(FP32) → barrier → ConvertF32ToF16] with a single dispatch
+// on the CoopMat2 GEMM path.
+//
+// Pipeline per row m in [0, M):
+//   x[m,:]          = In[m, 0..K)
+//   rms_inv         = 1 / sqrt(mean(x^2) + eps)
+//   Out[m, k]       = float16_t(x[m, k] * rms_inv * NormW[k])
+//
+// Dispatch: (M, 1, 1) workgroups of 256 threads (one WG per row).
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufIn    { float      In[];    }; // [M, K]
+layout(set = 0, binding = 1) readonly  buffer BufNorm  { float      NormW[]; }; // [K]
+layout(set = 0, binding = 2) writeonly buffer BufOut   { float16_t  Out[];   }; // [M, K] FP16
+
+layout(push_constant) uniform PushConstants {
+    uint K;      // hidden dim (multiple of 32)
+    uint M;      // number of rows (seqLen)
+    float eps;   // RmsNorm epsilon
+};
+
+shared float s_rms_inv;
+shared float s_warp_sums[8];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= M) return;
+
+    uint tid = gl_LocalInvocationID.x;   // 0..255
+    uint warp_id = tid >> 5u;            // 0..7
+    uint lane = tid & 31u;               // 0..31
+
+    uint in_base  = row * K;
+    uint out_base = row * K;
+
+    // Phase 1: Compute RMS inverse across this row
+    float partial_sq = 0.0;
+    for (uint i = tid; i < K; i += 256u) {
+        float x = In[in_base + i];
+        partial_sq += x * x;
+    }
+    float warp_sum = subgroupAdd(partial_sq);
+    if (lane == 0u) s_warp_sums[warp_id] = warp_sum;
+    barrier();
+
+    float sum_sq = 0.0;
+    if (tid < 8u) sum_sq = s_warp_sums[tid];
+    if (warp_id == 0u) {
+        sum_sq = subgroupAdd(sum_sq);
+        if (lane == 0u) s_rms_inv = inversesqrt(sum_sq / float(K) + eps);
+    }
+    barrier();
+    float rms_inv = s_rms_inv;
+
+    // Phase 2: Normalize and cast to FP16
+    for (uint i = tid; i < K; i += 256u) {
+        float v = In[in_base + i] * rms_inv * NormW[i];
+        Out[out_base + i] = float16_t(v);
+    }
+}
