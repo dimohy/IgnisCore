@@ -1,0 +1,58 @@
+#version 450
+
+// Split-K decode Flash Attention reduce kernel.
+// Combines splitK partials per head into final output.
+//
+// Aux: [splitK, numQHeads, headDim + 2]  float32 (per-split partial o, m, l)
+// O:   [numQHeads, headDim]              float32 (final output, seq-major for qLen=1: O[h*headDim + d])
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer AuxBuf { float Aux[]; };
+layout(set = 0, binding = 1) writeonly buffer OBuf  { float O[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numQHeads;
+    uint headDim;
+    uint splitK;
+};
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= numQHeads) return;
+
+    uint tid = gl_LocalInvocationIndex;
+
+    uint dpt = headDim / 256;
+    uint d_out = tid * dpt;
+
+    // Stage 1: find global m_max across all splits
+    float m_max = -1.0e30;
+    for (uint s = 0; s < splitK; s++) {
+        uint aux_base = (s * numQHeads + h) * (headDim + 2);
+        float m = Aux[aux_base + headDim];
+        m_max = max(m_max, m);
+    }
+
+    // Stage 2: weighted sum of partial o's, accumulate total L
+    float o0 = 0.0;
+    float o1 = 0.0;
+    float L = 0.0;
+    for (uint s = 0; s < splitK; s++) {
+        uint aux_base = (s * numQHeads + h) * (headDim + 2);
+        float m_s = Aux[aux_base + headDim];
+        float l_s = Aux[aux_base + headDim + 1];
+        if (l_s == 0.0) continue;          // empty split (kv_start >= kv_end)
+        float w = exp(m_s - m_max);
+        L += w * l_s;
+        o0 += w * Aux[aux_base + d_out];
+        if (dpt > 1) o1 += w * Aux[aux_base + d_out + 1];
+    }
+
+    float inv_l = (L > 0.0) ? (1.0 / L) : 0.0;
+    // Output layout matches FlashAttentionPrefill with qLen=1:
+    //   O[q * numQHeads * headDim + h * headDim + d] = O[h * headDim + d]
+    uint o_base = h * headDim;
+    O[o_base + d_out] = o0 * inv_l;
+    if (dpt > 1) O[o_base + d_out + 1] = o1 * inv_l;
+}

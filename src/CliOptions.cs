@@ -35,6 +35,8 @@ public sealed class CliOptions
     public string? BenchPpList { get; set; }
     /// <summary>Use BC=32 variant of FlashAttn prefill FP16-KV shader (4x fewer outer iterations). Default: true.</summary>
     public bool FaBc32 { get; set; } = true;
+    /// <summary>Use Split-K decode Flash Attention (splits KV across multiple WGs per head). 0 = disabled. Default: 8.</summary>
+    public int FaDecodeSplitK { get; set; } = 8;
 
     public static CliOptions Parse(string[] args)
     {
@@ -130,6 +132,9 @@ public sealed class CliOptions
                     break;
                 case "--no-fa-bc32":
                     opts.FaBc32 = false;
+                    break;
+                case "--fa-decode-splitk" when i + 1 < args.Length:
+                    opts.FaDecodeSplitK = int.Parse(args[++i]);
                     break;
                 case "--help":
                     PrintHelp();

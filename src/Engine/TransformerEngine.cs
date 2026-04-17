@@ -1176,7 +1176,18 @@ public sealed unsafe class TransformerEngine : IDisposable
             // Decode via FlashAttentionPrefill(qLen=1) — constant shared memory,
             // works for any kvLen (unlike fused_attention_decode which capped at 2048).
             // Q is in QBuf [H,1,D] = [H,D]; output to AttnOut [1,H,D] = [H,D]. Same layout.
-            if (attnKvIsFp16)
+            uint splitK = Gpu.TensorOps.DecodeSplitK;
+            if (attnKvIsFp16 && splitK >= 2 && kvLen >= splitK * 32)
+            {
+                // Split-K decode: better GPU occupancy for long-ctx decode.
+                // Reuse _scratch.ScoresBuf as aux (it is unused during decode attention).
+                ulong auxSize = (ulong)(splitK * numQHeads * ((uint)headDim + 2) * sizeof(float));
+                _ops.FlashAttentionDecodeSplitK(_scratch.QBuf, kCacheAttn, vCacheAttn, _scratch.ScoresBuf, _scratch.AttnOut,
+                    numQHeads, numKvHeads, kvLen, (uint)headDim,
+                    attnScaling, slidingWindow, posOffset, maxSeqAttn, splitK,
+                    qBytes, cacheSizeAttn, cacheSizeAttn, auxSize, attnOutBytes);
+            }
+            else if (attnKvIsFp16)
                 _ops.FlashAttentionPrefillFp16Kv(_scratch.QBuf, kCacheAttn, vCacheAttn, _scratch.AttnOut,
                     numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
                     attnScaling, slidingWindow, posOffset, maxSeqAttn,

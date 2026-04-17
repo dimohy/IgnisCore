@@ -931,6 +931,12 @@ public sealed unsafe class TensorOps : IDisposable
     /// </summary>
     public static bool UseFlashAttnBc32 { get; set; } = false;
 
+    /// <summary>
+    /// Split-K factor for decode Flash Attention (0 or 1 = disabled). Values 2/4/8 are typical.
+    /// Only applies to FP16-KV path, qLen=1.
+    /// </summary>
+    public static uint DecodeSplitK { get; set; } = 0;
+
     public void FlashAttentionPrefillFp16Kv(Buffer q, Buffer kCache, Buffer vCache, Buffer output,
         uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
         float scale, uint slidingWindow, uint posOffset, uint maxSeqLen,
@@ -965,7 +971,59 @@ public sealed unsafe class TensorOps : IDisposable
     }
 
     /// <summary>
-    /// GEMM with transposed B: C = A × B^T.
+    /// Split-K decode Flash Attention (qLen=1 only). Splits KV range across <paramref name="splitK"/>
+    /// workgroups per head for better GPU occupancy, then reduces partials into final output.
+    /// Aux buffer must be at least splitK * numQHeads * (headDim + 2) * sizeof(float) bytes.
+    /// </summary>
+    public void FlashAttentionDecodeSplitK(Buffer q, Buffer kCache, Buffer vCache, Buffer aux, Buffer output,
+        uint numQHeads, uint numKvHeads, uint kvLen, uint headDim,
+        float scale, uint slidingWindow, uint posOffset, uint maxSeqLen, uint splitK,
+        ulong qSize, ulong kCacheSize, ulong vCacheSize, ulong auxSize, ulong outputSize)
+    {
+        var partial = GetOrCreatePipeline("flash_attn_decode_splitk", 4, pushConstantSize: 36);
+        var dsPartial = partial.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> partialBindings =
+        [
+            (0, q, qSize),
+            (1, kCache, kCacheSize),
+            (2, vCache, vCacheSize),
+            (3, aux, auxSize),
+        ];
+        partial.UpdateDescriptorSet(dsPartial, partialBindings);
+
+        Span<byte> pc1 = stackalloc byte[36];
+        MemoryMarshal.Write(pc1, numQHeads);
+        MemoryMarshal.Write(pc1[4..], numKvHeads);
+        MemoryMarshal.Write(pc1[8..], kvLen);
+        MemoryMarshal.Write(pc1[12..], headDim);
+        MemoryMarshal.Write(pc1[16..], scale);
+        MemoryMarshal.Write(pc1[20..], slidingWindow);
+        MemoryMarshal.Write(pc1[24..], posOffset);
+        MemoryMarshal.Write(pc1[28..], maxSeqLen);
+        MemoryMarshal.Write(pc1[32..], splitK);
+        fixed (byte* pPC = pc1)
+        {
+            DispatchCompute(partial, dsPartial, pPC, 36, numQHeads * splitK, 1, 1);
+        }
+
+        InsertBarrier();
+
+        var reduce = GetOrCreatePipeline("flash_attn_decode_splitk_reduce", 2, pushConstantSize: 12);
+        var dsReduce = reduce.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> reduceBindings =
+        [
+            (0, aux, auxSize),
+            (1, output, outputSize),
+        ];
+        reduce.UpdateDescriptorSet(dsReduce, reduceBindings);
+
+        Span<uint> pc2 = stackalloc uint[3];
+        pc2[0] = numQHeads; pc2[1] = headDim; pc2[2] = splitK;
+        fixed (uint* pPC = pc2)
+        {
+            DispatchCompute(reduce, dsReduce, pPC, 12, numQHeads, 1, 1);
+        }
+    }
     /// A: [M, K], B: [N, K] (row-major), C: [M, N]
     /// LLM의 가중치 행렬은 [out_dim, in_dim] 형태이므로 TransB가 필요.
     /// </summary>

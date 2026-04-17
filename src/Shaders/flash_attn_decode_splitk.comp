@@ -1,0 +1,139 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Split-K decode Flash Attention partial kernel (qLen=1).
+// Each workgroup handles one (head, kv-split) partition and writes partial (o, m, l) to aux buffer.
+// A companion reduce shader combines the splitK partials per head.
+//
+// qLen is assumed = 1 (decode path only).
+// Q: [numQHeads, 1, headDim]            float32
+// K: [numKvHeads, maxSeqLen, headDim]   float16
+// V: [numKvHeads, maxSeqLen, headDim]   float16
+// Aux: [splitK, numQHeads, headDim + 2] float32  (last 2 slots per head = m, l)
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float     Q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float16_t K[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { float16_t V[]; };
+layout(set = 0, binding = 3) writeonly buffer AuxBuf { float Aux[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint numQHeads;
+    uint numKvHeads;
+    uint kvLen;
+    uint headDim;
+    float scale;
+    uint slidingWindow;
+    uint posOffset;
+    uint maxSeqLen;
+    uint splitK;
+};
+
+#define BC 32
+#define SG_COUNT 8
+#define KV_PER_SG 4
+#define SG_SIZE 32
+
+shared float s_q[512];
+shared float s_scores[BC];
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint h = wg / splitK;
+    uint split_idx = wg % splitK;
+    if (h >= numQHeads) return;
+
+    uint kv_h = h * numKvHeads / numQHeads;
+    uint tid = gl_LocalInvocationIndex;
+    uint sg_id = gl_SubgroupID;
+    uint sg_lane = gl_SubgroupInvocationID;
+
+    uint dpt = headDim / 256;
+    uint d_out = tid * dpt;
+    uint dps = headDim / SG_SIZE;
+
+    // Load Q row (q=0 always for decode)
+    uint q_base = h * headDim;
+    if (tid < headDim) s_q[tid] = Q[q_base + tid];
+    if (dpt > 1 && tid + 256 < headDim) s_q[tid + 256] = Q[q_base + tid + 256];
+    barrier();
+
+    // Global KV range for this query position
+    uint q_pos = posOffset;
+    uint kv_global_end = min(kvLen, q_pos + 1);
+    uint kv_global_start = 0;
+    if (slidingWindow > 0 && q_pos >= slidingWindow) {
+        kv_global_start = q_pos - slidingWindow;
+    }
+
+    // Partition KV range across splits
+    uint total = kv_global_end - kv_global_start;
+    uint chunk = (total + splitK - 1) / splitK;
+    uint kv_start = kv_global_start + split_idx * chunk;
+    uint kv_end = min(kv_start + chunk, kv_global_end);
+
+    float m_val = -1.0e30;
+    float l_val = 0.0;
+    float o0 = 0.0;
+    float o1 = 0.0;
+
+    if (kv_start < kv_end) {
+        for (uint kv_block = kv_start; kv_block < kv_end; kv_block += BC) {
+            uint block_end = min(kv_block + BC, kv_end);
+            uint block_size = block_end - kv_block;
+
+            for (uint k = 0; k < KV_PER_SG; k++) {
+                uint slot = k * SG_COUNT + sg_id;
+                float score = -1.0e30;
+                if (slot < block_size) {
+                    uint kv_pos = kv_block + slot;
+                    uint k_base = kv_h * maxSeqLen * headDim + kv_pos * headDim;
+                    float partial = 0.0;
+                    for (uint i = 0; i < dps; i++) {
+                        uint d = sg_lane * dps + i;
+                        partial += s_q[d] * float(K[k_base + d]);
+                    }
+                    score = subgroupAdd(partial) * scale;
+                }
+                if (sg_lane == 0) s_scores[slot] = score;
+            }
+            barrier();
+
+            float m_block = -1.0e30;
+            for (uint c = 0; c < block_size; c++) {
+                m_block = max(m_block, s_scores[c]);
+            }
+            float m_new = max(m_val, m_block);
+            float alpha = exp(m_val - m_new);
+
+            o0 *= alpha;
+            if (dpt > 1) o1 *= alpha;
+            l_val *= alpha;
+            m_val = m_new;
+
+            for (uint c = 0; c < block_size; c++) {
+                float w = exp(s_scores[c] - m_new);
+                l_val += w;
+                uint kv_pos = kv_block + c;
+                uint v_base = kv_h * maxSeqLen * headDim + kv_pos * headDim;
+                o0 += w * float(V[v_base + d_out]);
+                if (dpt > 1) o1 += w * float(V[v_base + d_out + 1]);
+            }
+            barrier();
+        }
+    }
+
+    // Write partial to aux buffer.
+    // Layout: Aux[split_idx * numQHeads * (headDim + 2) + h * (headDim + 2) + d]
+    uint aux_base = (split_idx * numQHeads + h) * (headDim + 2);
+    Aux[aux_base + d_out] = o0;
+    if (dpt > 1) Aux[aux_base + d_out + 1] = o1;
+    if (tid == 0) {
+        Aux[aux_base + headDim] = m_val;
+        Aux[aux_base + headDim + 1] = l_val;
+    }
+}
