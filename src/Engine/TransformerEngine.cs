@@ -1154,9 +1154,11 @@ public sealed unsafe class TransformerEngine : IDisposable
         _ops.InsertBarrier(); // B6: KCache/VCache from copies + TQ decode
         if (seqLen == 1 && !DebugForceSlowDecode)
         {
-            // Fused attention decode: score + softmax + value in single dispatch
-            _ops.FusedAttentionDecode(_scratch.QBuf, kCacheAttn, vCacheAttn, _scratch.AttnOut,
-                numQHeads, numKvHeads, kvLen, (uint)headDim,
+            // Decode via FlashAttentionPrefill(qLen=1) — constant shared memory,
+            // works for any kvLen (unlike fused_attention_decode which capped at 2048).
+            // Q is in QBuf [H,1,D] = [H,D]; output to AttnOut [1,H,D] = [H,D]. Same layout.
+            _ops.FlashAttentionPrefill(_scratch.QBuf, kCacheAttn, vCacheAttn, _scratch.AttnOut,
+                numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
                 attnScaling, slidingWindow, posOffset, maxSeqAttn,
                 qBytes, cacheSizeAttn, cacheSizeAttn, attnOutBytes);
         }
