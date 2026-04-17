@@ -328,8 +328,9 @@ public sealed class TurboQuantKvCache : IDisposable
     }
 
     /// <summary>
-    /// Decode all heads from compressed buffer to FP32 output buffer.
-    /// Uses single TqDecode shader (WHT-based: unpack + centroid + IWHT in one dispatch).
+    /// Decode all heads from compressed buffer to output buffer in a SINGLE batched dispatch.
+    /// Shader computes (headIdx, posIdx) from workgroup ID via kvLenPerHead/maxSeqLen.
+    /// Reduces per-layer dispatches from (2 * numHeads) to 2 (K + V).
     /// </summary>
     private void DecodeAllHeads(
         Buffer compressedBuf, TurboQuantContext tq, Buffer output,
@@ -342,34 +343,29 @@ public sealed class TurboQuantKvCache : IDisposable
         uint qjlUintOffset = (uint)(tq.OffsetQjlSigns / 4);
         uint numCentroids = (uint)tq.NumCentroids;
         ulong codebookSize = (ulong)(numCentroids * sizeof(float));
+        ulong rotSize = (ulong)(tq.RotBufFloatCount * sizeof(float));
+        uint rotModeVal = (uint)tq.RotationMode;
+        uint totalVecs = numHeads * kvLen;
 
-        for (uint h = 0; h < numHeads; h++)
+        if (_fp16Temp)
         {
-            uint baseUintOffset = h * maxSeqLen * compUintPerVec;
-            uint outputBaseFloat = h * maxSeqLen * dim;
-
-            ulong rotSize = (ulong)(tq.RotBufFloatCount * sizeof(float));
-            uint rotModeVal = (uint)tq.RotationMode;
-            if (_fp16Temp)
-            {
-                _ops.TqDecodeFp16(compressedBuf, tq.GpuCentroids, output,
-                    tq.GpuRotParams,
-                    kvLen, dim, mseBitWidth, qjlEnabled,
-                    compUintPerVec, mseUintOffset, qjlUintOffset,
-                    numCentroids, baseUintOffset, outputBaseFloat,
-                    compBufSize, codebookSize, outputSize, rotSize,
-                    rotModeVal);
-            }
-            else
-            {
-                _ops.TqDecode(compressedBuf, tq.GpuCentroids, output,
-                    tq.GpuRotParams,
-                    kvLen, dim, mseBitWidth, qjlEnabled,
-                    compUintPerVec, mseUintOffset, qjlUintOffset,
-                    numCentroids, baseUintOffset, outputBaseFloat,
-                    compBufSize, codebookSize, outputSize, rotSize,
-                    rotModeVal);
-            }
+            _ops.TqDecodeFp16(compressedBuf, tq.GpuCentroids, output,
+                tq.GpuRotParams,
+                totalVecs, dim, mseBitWidth, qjlEnabled,
+                compUintPerVec, mseUintOffset, qjlUintOffset,
+                numCentroids, 0u, 0u,
+                compBufSize, codebookSize, outputSize, rotSize,
+                rotModeVal, kvLenPerHead: kvLen, maxSeqLen: maxSeqLen);
+        }
+        else
+        {
+            _ops.TqDecode(compressedBuf, tq.GpuCentroids, output,
+                tq.GpuRotParams,
+                totalVecs, dim, mseBitWidth, qjlEnabled,
+                compUintPerVec, mseUintOffset, qjlUintOffset,
+                numCentroids, 0u, 0u,
+                compBufSize, codebookSize, outputSize, rotSize,
+                rotModeVal, kvLenPerHead: kvLen, maxSeqLen: maxSeqLen);
         }
     }
 

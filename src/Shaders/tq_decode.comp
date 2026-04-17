@@ -28,6 +28,8 @@ layout(push_constant) uniform PushConstants {
     uint baseUintOffset;
     uint outputBaseFloat;
     uint rotMode;          // 0=IWHT, 1=Planar, 2=IsoFast, 3=IsoFull
+    uint kvLenPerHead;     // positions per head (0 = single-head mode)
+    uint maxSeqLen;        // per-head stride in vectors
 };
 
 shared float s_vec[512];
@@ -35,11 +37,22 @@ shared float s_reduce[256];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint vecIdx = gl_WorkGroupID.x;
-    if (vecIdx >= numVecs) return;
+    uint wgVec = gl_WorkGroupID.x;
+    if (wgVec >= numVecs) return;
+
+    uint vecBase;
+    uint outputIdx;
+    if (kvLenPerHead > 0u) {
+        uint headIdx = wgVec / kvLenPerHead;
+        uint posIdx = wgVec % kvLenPerHead;
+        vecBase = baseUintOffset + (headIdx * maxSeqLen + posIdx) * compUintStride;
+        outputIdx = outputBaseFloat + (headIdx * maxSeqLen + posIdx) * dim;
+    } else {
+        vecBase = baseUintOffset + wgVec * compUintStride;
+        outputIdx = outputBaseFloat + wgVec * dim;
+    }
 
     uint elemPerThread = (dim + 255u) / 256u;
-    uint vecBase = baseUintOffset + vecIdx * compUintStride;
 
     // === Step 1: Read norms ===
     float l2Norm = uintBitsToFloat(compressed[vecBase]);
@@ -193,7 +206,7 @@ void main() {
     for (uint e = 0; e < elemPerThread; e++) {
         uint coordIdx = tid + e * 256u;
         if (coordIdx < dim) {
-            output_data[outputBaseFloat + vecIdx * dim + coordIdx] = s_vec[coordIdx] * invSqrtD;
+            output_data[outputIdx + coordIdx] = s_vec[coordIdx] * invSqrtD;
         }
     }
 }

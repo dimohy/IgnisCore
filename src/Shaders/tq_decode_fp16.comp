@@ -24,17 +24,31 @@ layout(push_constant) uniform PushConstants {
     uint baseUintOffset;
     uint outputBaseFloat;  // element index (half-units), not bytes
     uint rotMode;
+    uint kvLenPerHead;     // positions per head (0 = single-head mode)
+    uint maxSeqLen;        // per-head stride in vectors
 };
 
 shared float s_vec[512];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint vecIdx = gl_WorkGroupID.x;
-    if (vecIdx >= numVecs) return;
+    uint wgVec = gl_WorkGroupID.x;
+    if (wgVec >= numVecs) return;
+
+    // Multi-head mode: remap linear workgroup index → (headIdx, posIdx)
+    uint vecBase;
+    uint outputIdx;
+    if (kvLenPerHead > 0u) {
+        uint headIdx = wgVec / kvLenPerHead;
+        uint posIdx = wgVec % kvLenPerHead;
+        vecBase = baseUintOffset + (headIdx * maxSeqLen + posIdx) * compUintStride;
+        outputIdx = outputBaseFloat + (headIdx * maxSeqLen + posIdx) * dim;
+    } else {
+        vecBase = baseUintOffset + wgVec * compUintStride;
+        outputIdx = outputBaseFloat + wgVec * dim;
+    }
 
     uint elemPerThread = (dim + 255u) / 256u;
-    uint vecBase = baseUintOffset + vecIdx * compUintStride;
 
     float l2Norm = uintBitsToFloat(compressed[vecBase]);
     float residualNorm = qjlEnabled != 0 ? uintBitsToFloat(compressed[vecBase + 1]) : 0.0;
@@ -170,7 +184,7 @@ void main() {
     for (uint e = 0; e < elemPerThread; e++) {
         uint coordIdx = tid + e * 256u;
         if (coordIdx < dim) {
-            output_data[outputBaseFloat + vecIdx * dim + coordIdx] = float16_t(s_vec[coordIdx] * invSqrtD);
+            output_data[outputIdx + coordIdx] = float16_t(s_vec[coordIdx] * invSqrtD);
         }
     }
 }

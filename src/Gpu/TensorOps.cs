@@ -1727,9 +1727,9 @@ public sealed unsafe class TensorOps : IDisposable
         uint compUintStride, uint mseUintOffset, uint qjlUintOffset,
         uint numCentroids, uint baseUintOffset, uint outputBaseFloat,
         ulong compSize, ulong codebookSize, ulong outputSize, ulong rotSize,
-        uint rotMode)
+        uint rotMode, uint kvLenPerHead = 0, uint maxSeqLen = 0)
     {
-        var pipeline = GetOrCreatePipeline("tq_decode", 4, pushConstantSize: 44);
+        var pipeline = GetOrCreatePipeline("tq_decode", 4, pushConstantSize: 52);
         var ds = pipeline.AllocateDescriptorSet();
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
@@ -1740,7 +1740,7 @@ public sealed unsafe class TensorOps : IDisposable
         ];
         pipeline.UpdateDescriptorSet(ds, bindings);
 
-        Span<uint> pc = stackalloc uint[11];
+        Span<uint> pc = stackalloc uint[13];
         pc[0] = numVecs;
         pc[1] = dim;
         pc[2] = mseBitWidth;
@@ -1752,10 +1752,12 @@ public sealed unsafe class TensorOps : IDisposable
         pc[8] = baseUintOffset;
         pc[9] = outputBaseFloat;
         pc[10] = rotMode;
+        pc[11] = kvLenPerHead;
+        pc[12] = maxSeqLen;
         fixed (uint* pPC = pc)
         {
             // One workgroup of 256 threads per vector
-            DispatchCompute(pipeline, ds, pPC, 44, numVecs, 1, 1);
+            DispatchCompute(pipeline, ds, pPC, 52, numVecs, 1, 1);
         }
     }
 
@@ -1769,9 +1771,9 @@ public sealed unsafe class TensorOps : IDisposable
         uint compUintStride, uint mseUintOffset, uint qjlUintOffset,
         uint numCentroids, uint baseUintOffset, uint outputBaseFloat,
         ulong compSize, ulong codebookSize, ulong outputSize, ulong rotSize,
-        uint rotMode)
+        uint rotMode, uint kvLenPerHead = 0, uint maxSeqLen = 0)
     {
-        var pipeline = GetOrCreatePipeline("tq_decode_fp16", 4, pushConstantSize: 44);
+        var pipeline = GetOrCreatePipeline("tq_decode_fp16", 4, pushConstantSize: 52);
         var ds = pipeline.AllocateDescriptorSet();
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
@@ -1782,7 +1784,7 @@ public sealed unsafe class TensorOps : IDisposable
         ];
         pipeline.UpdateDescriptorSet(ds, bindings);
 
-        Span<uint> pc = stackalloc uint[11];
+        Span<uint> pc = stackalloc uint[13];
         pc[0] = numVecs;
         pc[1] = dim;
         pc[2] = mseBitWidth;
@@ -1794,9 +1796,11 @@ public sealed unsafe class TensorOps : IDisposable
         pc[8] = baseUintOffset;
         pc[9] = outputBaseFloat;
         pc[10] = rotMode;
+        pc[11] = kvLenPerHead;
+        pc[12] = maxSeqLen;
         fixed (uint* pPC = pc)
         {
-            DispatchCompute(pipeline, ds, pPC, 44, numVecs, 1, 1);
+            DispatchCompute(pipeline, ds, pPC, 52, numVecs, 1, 1);
         }
     }
 

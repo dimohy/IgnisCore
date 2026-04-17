@@ -1052,7 +1052,7 @@ public sealed unsafe class TransformerEngine : IDisposable
                 KvCacheCopyAdaptive(_scratch.VBuf, vC, numKvHeads, seqLen,
                     (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
 
-                TqKvCache!.WriteKV(_scratch.KBuf, _scratch.VBuf, layer,
+                TqKvCache?.WriteKV(_scratch.KBuf, _scratch.VBuf, layer,
                     numKvHeads, seqLen, (uint)headDim, posOffset, kvBytes);
             }
             else if (fusePrefillTranspose)
