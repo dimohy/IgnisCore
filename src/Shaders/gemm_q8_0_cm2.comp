@@ -98,7 +98,7 @@ float16_t dequantFuncQ8_0(const in decodeBufQ8_0 bl, const in uint blockCoords[2
 }
 
 #define MAT_TYPE float16_t
-#define ACC_TYPE float
+#define ACC_TYPE float16_t
 #define D_TYPE   float
 #define DECODEFUNCA , dequantFuncQ8_0
 
