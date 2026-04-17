@@ -25,6 +25,12 @@ public sealed class CliOptions
     public string? ImagePath { get; set; }
     public string? GgufType { get; set; }
     public bool MinimalBarriers { get; set; }
+    /// <summary>Benchmark prefill length in tokens (0 = use default prompt).</summary>
+    public int BenchPp { get; set; }
+    /// <summary>Benchmark decode token count.</summary>
+    public int BenchTg { get; set; } = 128;
+    /// <summary>Comma-separated prefill lengths for sweep mode (e.g. "512,2048,4096,8192").</summary>
+    public string? BenchPpList { get; set; }
 
     public static CliOptions Parse(string[] args)
     {
@@ -97,6 +103,15 @@ public sealed class CliOptions
                 case "--minimal-barriers":
                     opts.MinimalBarriers = true;
                     break;
+                case "--bench-pp" when i + 1 < args.Length:
+                    opts.BenchPp = int.Parse(args[++i]);
+                    break;
+                case "--bench-tg" when i + 1 < args.Length:
+                    opts.BenchTg = int.Parse(args[++i]);
+                    break;
+                case "--bench-pp-list" when i + 1 < args.Length:
+                    opts.BenchPpList = args[++i];
+                    break;
                 case "--help":
                     PrintHelp();
                     Environment.Exit(0);
@@ -132,6 +147,8 @@ public sealed class CliOptions
               --tq-bits <int>         TurboQuant MSE bit width (default: 4)
               --kv-rotate <mode>      Rotation mode: wht, planar, isofast (default), isofull
               --benchmark             Run performance benchmark and exit
+              --bench-pp <int>        Benchmark prefill length in tokens (synthesized)
+              --bench-tg <int>        Benchmark decode token count (default: 128)
               --raw                   Raw prompt mode (no chat template)
               --prompt <text>         Single prompt mode (non-interactive)
               --image <path>          Image file path (BMP) for vision input

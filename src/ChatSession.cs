@@ -400,10 +400,23 @@ public sealed class ChatSession : IDisposable
     /// Run performance benchmark and return results.
     /// </summary>
     public (double ttftMs, double tokPerSec, double msPerTok, int decodedTokens, double prefillTokPerSec) RunBenchmark(
-        string prompt = "Hello, world", int benchTokens = 128)
+        string prompt = "Hello, world", int benchTokens = 128, int ppLen = 0)
     {
-        string fullPrompt = $"<|turn>user\n{prompt}<turn|>\n<|turn>model\n";
-        int[] inputIds = _tokenizer.Encode(fullPrompt);
+        int[] inputIds;
+        if (ppLen > 0)
+        {
+            // Synthesize a prompt of exactly ppLen tokens for long-context benchmarking.
+            // Token id 100 is a plain BPE token (non-special); safe as synthetic filler.
+            // llama-bench follows the same pattern for -p N measurements.
+            inputIds = new int[ppLen];
+            inputIds[0] = 2; // BOS
+            for (int i = 1; i < ppLen; i++) inputIds[i] = 100 + (i & 0xFF);
+        }
+        else
+        {
+            string fullPrompt = $"<|turn>user\n{prompt}<turn|>\n<|turn>model\n";
+            inputIds = _tokenizer.Encode(fullPrompt);
+        }
         int promptLen = inputIds.Length;
 
         // Warmup
