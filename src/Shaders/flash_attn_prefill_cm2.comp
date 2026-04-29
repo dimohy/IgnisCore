@@ -1,21 +1,15 @@
 #version 450
 
-// FlashAttention Prefill — NVIDIA CoopMat2 port for IgnisCore.
-// Port of llama.cpp flash_attn_cm2.comp + flash_attn_base.glsl, simplified for
-// Gemma 4's exact layout. Excludes ALiBi, logit softcap, external mask buffer,
-// and non-FP16 KV (Q8_0 KV is a future extension).
+// FlashAttention Prefill — NVIDIA CoopMat2 path adapted from llama.cpp Vulkan.
 //
-// Q layout: [numQHeads, qLen, headDim]           float32
-// K cache:  [numKvHeads, maxSeqLen, headDim]     float16
-// V cache:  [numKvHeads, maxSeqLen, headDim]     float16
-// O layout: [qLen, numQHeads, headDim]           float32   (seq-first, matches FlashAttentionPrefillFp16Kv)
+// Layouts:
+//   Q: [numQHeads, qLen, headDim] FP32
+//   K: [numKvHeads, maxSeqLen, headDim] FP16
+//   V: [numKvHeads, maxSeqLen, headDim] FP16
+//   O: [qLen, numQHeads, headDim] FP32
 //
-// Supported features:
-//   - GQA (numKvHeads <= numQHeads, gqa_ratio = numQHeads/numKvHeads)
-//   - Causal mask via posOffset (query token t attends to keys [0, posOffset + t])
-//   - Sliding window (slidingWindow > 0 restricts to [posOffset + t - slidingWindow + 1, posOffset + t])
-//   - Split-K (k_num > 1: partial output + per-row L/M, finalized by split_k_reduce shader)
-//   - Sink tokens (Flags bit 0: attention sink per head, stored right after O/L/M for split_k)
+// This intentionally mirrors llama.cpp's flash_attn_cm2.comp shape for
+// headDim=256: Br=64, Bc=32, full HSV_pad output width in one CoopMat2 tile.
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
@@ -31,56 +25,31 @@
 #extension GL_KHR_shader_subgroup_vote : enable
 #extension GL_EXT_null_initializer : enable
 
-// -----------------------------------------------------------------------------
-// Spec constants
-// -----------------------------------------------------------------------------
-// Use fixed workgroup size (128 = 4 subgroups on NVIDIA) to avoid the
-// "local_size_x_id default = 0" trap when SpecializationInfo is absent on host.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
-layout (constant_id =  0) const uint32_t Br = 16;           // query rows per tile
-layout (constant_id =  1) const uint32_t Bc = 32;           // kv columns per tile
-layout (constant_id =  2) const uint32_t HSK = 256;         // head_dim for K (Gemma 4: 256)
-layout (constant_id =  3) const uint32_t HSV = 256;         // head_dim for V (Gemma 4: 256)
-layout (constant_id =  4) const uint32_t Clamp = 0;         // 0=aligned (no clamp), 1=clamp
-layout (constant_id =  5) const uint32_t Flags = 0;         // bit0=SINK_ENABLE
 
-// Round up head sizes to a multiple of 16 (cooperative-matrix requirement)
+layout (constant_id = 0) const uint32_t Br    = 64;
+layout (constant_id = 1) const uint32_t Bc    = 32;
+layout (constant_id = 2) const uint32_t HSK   = 256;
+layout (constant_id = 3) const uint32_t HSV   = 256;
+layout (constant_id = 4) const uint32_t Clamp = 0;
+layout (constant_id = 5) const uint32_t Flags = 0;
+
 const uint32_t HSK_pad = (HSK + 15) & ~15;
 const uint32_t HSV_pad = (HSV + 15) & ~15;
 
 const bool SINK_ENABLE = (Flags & 1) != 0;
 
-#define ACC_TYPE float
+#define ACC_TYPE float16_t
 #define Q_TYPE   float
 #define D_TYPE   float
 #define CEIL_DIV(a, b) (((a) + (b) - 1) / (b))
 
-// -----------------------------------------------------------------------------
-// Bindings
-// -----------------------------------------------------------------------------
-// Q        — FP32, full prefill input.
-// K cache  — FP16, [numKvHeads, maxSeqLen, headDim].
-// V cache  — FP16, [numKvHeads, maxSeqLen, headDim].
-// O        — FP32 output. For k_num=1 it is the final [qLen, numQHeads, HSV].
-//            For k_num>1 it is a packed partial buffer (see split-K layout below).
-// sinks    — optional per-head sink logit (float[numQHeads]), only read if SINK_ENABLE.
-layout (binding = 0) readonly  buffer QBuf { float     Q[]; };
-layout (binding = 1) readonly  buffer KBuf { float16_t K[]; };
-layout (binding = 2) readonly  buffer VBuf { float16_t V[]; };
-layout (binding = 3) writeonly buffer OBuf { float     O[]; };
-layout (binding = 4) readonly  buffer SinkBuf { float sinks[]; };
+layout (binding = 0) readonly  buffer QBuf    { uint8_t Q[]; };
+layout (binding = 1) readonly  buffer KBuf    { uint8_t K[]; };
+layout (binding = 2) readonly  buffer VBuf    { uint8_t V[]; };
+layout (binding = 3) readonly  buffer SinkBuf { float sinks[]; };
+layout (binding = 4) writeonly buffer OBuf    { float O[]; };
 
-// -----------------------------------------------------------------------------
-// Push constants
-// -----------------------------------------------------------------------------
-// Simplified relative to llama.cpp: IgnisCore uses a single fixed layout,
-// so most stride fields collapse into {numQHeads, numKvHeads, qLen, kvLen,
-// posOffset, maxSeqLen, slidingWindow}.
-//
-// Split-K:
-//   k_num >  1  → each workgroup handles a slab of split_kv kv-positions, writes
-//                 partial O and per-row (L, M) into O buffer; reduce shader fuses.
-//   k_num == 1  → full attention, writes final O directly.
 layout (push_constant) uniform parameter {
     uint numQHeads;
     uint numKvHeads;
@@ -89,162 +58,115 @@ layout (push_constant) uniform parameter {
     uint posOffset;
     uint maxSeqLen;
     uint slidingWindow;
-    uint split_kv;    // kv positions per split (for k_num > 1)
-    uint k_num;       // number of splits (1 = disabled)
+    uint split_kv;
+    uint k_num;
     float scale;
 } p;
 
-// -----------------------------------------------------------------------------
-// Indices — derived from gl_WorkGroupID
-// -----------------------------------------------------------------------------
-// WorkGroupID.x : query-tile index i (0..Tr-1)  OR  (i * k_num + split_k_index) when k_num>1
-// WorkGroupID.y : query head index (0..numQHeads-1)
-// WorkGroupID.z : unused (reserved for batch)
-uint32_t i;               // query tile index (tile spans rows [i*Br, (i+1)*Br) )
-uint32_t split_k_index;   // 0..k_num-1
-uint32_t iq2;             // query head
-uint32_t ik2;             // kv head (GQA: iq2 / gqa_ratio)
-uint32_t Tr;              // number of query tiles = ceil(qLen / Br)
-uint32_t start_j, end_j;  // kv tile range for this split
+uint32_t i;
+uint32_t split_k_index;
+uint32_t iq2;
+uint32_t ik2;
+uint32_t Tr;
+uint32_t start_j;
+uint32_t end_j;
 uint32_t gqa_ratio;
 
-void init_indices()
-{
+void init_indices() {
     gqa_ratio = p.numQHeads / p.numKvHeads;
     iq2 = gl_WorkGroupID.y;
     ik2 = iq2 / gqa_ratio;
-    Tr  = CEIL_DIV(p.qLen, Br);
+    Tr = CEIL_DIV(p.qLen, Br);
 
     if (p.k_num > 1) {
-        // WorkGroupID.x encodes (query_tile, split_k_index).
         split_k_index = gl_WorkGroupID.x % p.k_num;
-        i             = gl_WorkGroupID.x / p.k_num;
+        i = gl_WorkGroupID.x / p.k_num;
     } else {
-        i             = gl_WorkGroupID.x;
+        i = gl_WorkGroupID.x;
         split_k_index = 0;
     }
 
-    // KV tile range [start_j, end_j) this split is responsible for.
     uint32_t kv_begin = split_k_index * p.split_kv;
-    uint32_t kv_end   = min(p.kvLen, (split_k_index + 1) * p.split_kv);
+    uint32_t kv_end = min(p.kvLen, (split_k_index + 1) * p.split_kv);
     start_j = kv_begin / Bc;
-    end_j   = CEIL_DIV(kv_end, Bc);
+    end_j = CEIL_DIV(kv_end, Bc);
 }
 
-// Bias applied to softmax to stay in fp16 range (from llama.cpp).
 const float FATTN_KQ_MAX_OFFSET = 3.0f * 0.6931f;
-#define NEG_FLT_MAX_OVER_2 uintBitsToFloat(0xFEFFFFFFu)
+const ACC_TYPE NEG_ACC_MAX_OVER_2 = ACC_TYPE(-32752.0);
 
-// -----------------------------------------------------------------------------
-// Masking helpers
-// -----------------------------------------------------------------------------
-ACC_TYPE causalMask(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem) {
-    // row: local query row in tile [0, Br)   → global q pos = i*Br + row
-    // col: local kv col in tile   [0, Bc)   → global k pos = j*Bc + col  (passed via outerJ multiplier)
-    // We adjust S BEFORE writing to softmax: mark invalid positions with -FLT_MAX/2.
-    // row/col here are local indices inside a Br×Bc tile.
-    // The wrapper passes the global (i,j) via uint32_t parameters; handled in main loop.
-    return elem;
-}
+ACC_TYPE maxReduce(const in ACC_TYPE x, const in ACC_TYPE y) { return max(x, y); }
+ACC_TYPE smearReduce(const in ACC_TYPE x, const in ACC_TYPE y) { return x; }
 
-// Per-element op: replace elements with `replace` when row/col outside (numRows, numCols).
 ACC_TYPE replacePadding(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem,
-                       const in ACC_TYPE replace, const in uint32_t numRows, const in uint32_t numCols) {
-    if (row >= numRows || col >= numCols) return replace;
-    return elem;
+                        const in ACC_TYPE replace, const in uint32_t numRows, const in uint32_t numCols) {
+    return (row >= numRows || col >= numCols) ? replace : elem;
 }
 
-// Per-element op: apply exp().
 ACC_TYPE Exp(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem) {
     return exp(elem);
 }
 
-// Per-element op: max(elem, other).
 ACC_TYPE Max(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem, const in ACC_TYPE other) {
     return max(elem, other);
 }
 
-// Per-element op: row-wise max reduce helper for coopMatReduceNV.
-ACC_TYPE maxReduce(const in ACC_TYPE x, const in ACC_TYPE y) { return max(x, y); }
-
-// Per-element op: smear = use the first element (used after row-reduce to broadcast back).
-ACC_TYPE smearReduce(const in ACC_TYPE x, const in ACC_TYPE y) { return x; }
-
-// Per-element op: causal + sliding-window mask.
-// `row` encodes local q-row, `col` encodes local k-col.
-// Extra args: q_base (= i*Br), k_base (= j*Bc).
 ACC_TYPE applyCausalMask(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem,
-                        const in uint32_t q_base, const in uint32_t k_base) {
+                         const in uint32_t q_base, const in uint32_t k_base) {
     uint32_t q_global = q_base + row;
     uint32_t k_global = k_base + col;
     uint32_t q_pos = p.posOffset + q_global;
 
-    // Out-of-bounds rows/cols are handled by replacePadding separately.
     bool causal_ok = (k_global <= q_pos);
     bool window_ok = true;
     if (p.slidingWindow > 0) {
-        // k must be within [q_pos - slidingWindow + 1, q_pos].
         window_ok = (k_global + p.slidingWindow > q_pos);
     }
-    return (causal_ok && window_ok) ? elem : ACC_TYPE(NEG_FLT_MAX_OVER_2);
+
+    return (causal_ok && window_ok) ? elem : NEG_ACC_MAX_OVER_2;
 }
 
-// Per-element op: store output for k_num==1 path.
-// row = local q row, col = local V/HSV column. o_base = qLen*numQHeads*HSV slab base (=0 here).
 D_TYPE storeFinalO(const in uint32_t row, const in uint32_t col, const in D_TYPE elem,
-                  const in uint32_t q_base, const in uint32_t head) {
+                   const in uint32_t q_base, const in uint32_t head) {
     uint32_t q_global = q_base + row;
     if (q_global < p.qLen && col < HSV) {
-        // Output layout: [qLen, numQHeads, HSV]
         uint32_t out_idx = q_global * (p.numQHeads * HSV) + head * HSV + col;
-        O[out_idx] = D_TYPE(elem);
+        O[out_idx] = elem;
     }
     return elem;
 }
 
-// Split-K partial store: O-block for query row.
-// Partial O layout: [k_num, qLen, numQHeads, HSV]
 D_TYPE storePartialO(const in uint32_t row, const in uint32_t col, const in D_TYPE elem,
-                    const in uint32_t q_base, const in uint32_t head) {
+                     const in uint32_t q_base, const in uint32_t head) {
     uint32_t q_global = q_base + row;
     if (q_global < p.qLen && col < HSV) {
         uint32_t out_idx = split_k_index * (p.qLen * p.numQHeads * HSV)
                          + q_global * (p.numQHeads * HSV)
                          + head * HSV + col;
-        O[out_idx] = D_TYPE(elem);
+        O[out_idx] = elem;
     }
     return elem;
 }
 
-// Split-K L/M store (col0 only). L/M packed after partial O:
-//   offset = k_num * qLen * numQHeads * HSV  +  split_k_index * (qLen * numQHeads * 2) + ...
-// We place L at +0 and M at +(qLen*numQHeads) within each split's L/M block.
 ACC_TYPE storePartialLMCol0(const in uint32_t row, const in uint32_t col, const in ACC_TYPE elem,
-                           const in uint32_t lm_sub_offset, const in uint32_t q_base, const in uint32_t head) {
+                            const in uint32_t lm_sub_offset, const in uint32_t q_base, const in uint32_t head) {
     if (col != 0) return elem;
+
     uint32_t q_global = q_base + row;
     if (q_global >= p.qLen) return elem;
 
     uint32_t lm_base = p.k_num * p.qLen * p.numQHeads * HSV;
-    uint32_t split_base = split_k_index * (p.qLen * p.numQHeads * 2);  // 2 = L and M
-    uint32_t idx = lm_base + split_base + lm_sub_offset
-                 + q_global * p.numQHeads + head;
+    uint32_t split_base = split_k_index * (p.qLen * p.numQHeads * 2);
+    uint32_t idx = lm_base + split_base + lm_sub_offset + q_global * p.numQHeads + head;
     O[idx] = D_TYPE(elem);
     return elem;
 }
 
-// -----------------------------------------------------------------------------
-// Main
-// -----------------------------------------------------------------------------
 void main() {
     init_indices();
 
-    // Early-out: if query tile is entirely out-of-range
     if (i * Br >= p.qLen) return;
 
-    // ------------------------------------------------------------
-    // Build tensor layouts (CoopMat2 tensor API)
-    // ------------------------------------------------------------
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tensorLayoutQ =
         createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tensorLayoutK =
@@ -254,196 +176,143 @@ void main() {
 
     tensorViewNV<2, false, 1, 0> tensorViewTranspose = createTensorViewNV(2, false, 1, 0);
 
-    // Q for this head: rows=qLen, cols=HSK, row stride = HSK (contiguous per head slab).
     tensorLayoutQ = setTensorLayoutDimensionNV(tensorLayoutQ, p.qLen, HSK);
-    tensorLayoutQ = setTensorLayoutStrideNV  (tensorLayoutQ, HSK, 1);
+    tensorLayoutQ = setTensorLayoutStrideNV(tensorLayoutQ, HSK, 1);
 
-    // K for this head: rows=kvLen, cols=HSK, row stride = HSK.
     tensorLayoutK = setTensorLayoutDimensionNV(tensorLayoutK, p.kvLen, HSK);
-    tensorLayoutK = setTensorLayoutStrideNV  (tensorLayoutK, HSK, 1);
+    tensorLayoutK = setTensorLayoutStrideNV(tensorLayoutK, HSK, 1);
 
-    // V for this head: rows=kvLen, cols=HSV, row stride = HSV.
     tensorLayoutV = setTensorLayoutDimensionNV(tensorLayoutV, p.kvLen, HSV);
-    tensorLayoutV = setTensorLayoutStrideNV  (tensorLayoutV, HSV, 1);
+    tensorLayoutV = setTensorLayoutStrideNV(tensorLayoutV, HSV, 1);
 
-    // ------------------------------------------------------------
-    // Load Q tile (FP32 → FP16, pre-scaled)
-    // ------------------------------------------------------------
-    // Q byte offset for current head: iq2 * qLen * HSK * sizeof(float)
+    uint32_t q_base = i * Br;
     uint32_t q_byte_offset = iq2 * p.qLen * HSK * 4;
 
     coopmat<Q_TYPE, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseAccumulator> Qacc;
     coopmat<float16_t, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA> Qf16;
 
-    coopMatLoadTensorNV(Qacc, Q, q_byte_offset / 4,
-        sliceTensorLayoutNV(tensorLayoutQ, i * Br, Br, 0, HSK_pad));
+    coopMatLoadTensorNV(Qacc, Q, q_byte_offset,
+        sliceTensorLayoutNV(tensorLayoutQ, q_base, Br, 0, HSK_pad));
 
     Qf16 = coopmat<float16_t, gl_ScopeWorkgroup, Br, HSK_pad, gl_MatrixUseA>(Qacc);
     Qf16 *= float16_t(p.scale);
 
-    // ------------------------------------------------------------
-    // Online softmax accumulators (FlashAttention)
-    // ------------------------------------------------------------
-    coopmat<float16_t, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> Oacc
-        = coopmat<float16_t, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(0);
+    coopmat<float16_t, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> Oacc =
+        coopmat<float16_t, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(0);
 
-    coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> L
-        = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
-    coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> M
-        = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(NEG_FLT_MAX_OVER_2);
+    coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> L =
+        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
+    coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> M =
+        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(NEG_ACC_MAX_OVER_2);
 
-    uint32_t q_base = i * Br;
-
-    // ------------------------------------------------------------
-    // Main KV-tile loop
-    // ------------------------------------------------------------
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
         uint32_t k_base = j * Bc;
 
-        // Sliding-window early-skip: if the entire Bc tile is outside the window, skip.
         if (p.slidingWindow > 0) {
-            // Maximum q_pos in this tile:
             uint32_t q_max = p.posOffset + min(q_base + Br, p.qLen) - 1;
-            // Minimum k_pos in this tile that would still be within window:
-            //   k_pos + slidingWindow > q_pos  →  k_pos > q_pos - slidingWindow
-            // If k_base + Bc <= q_max - slidingWindow + 1, tile is out.
             if (q_max >= p.slidingWindow && (k_base + Bc) <= q_max + 1 - p.slidingWindow) {
                 continue;
             }
         }
 
-        // Full-causal early-skip: if k_base > posOffset + q_base + Br - 1, all masked.
         if (k_base > p.posOffset + q_base + Br - 1) {
             continue;
         }
 
-        // --------------------------------------------------------
-        // S = Q × K^T   (Br × Bc)
-        // --------------------------------------------------------
-        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> S
-            = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
+        coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> S =
+            coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
 
         coopmat<float16_t, gl_ScopeWorkgroup, HSK_pad, Bc, gl_MatrixUseB> K_T;
-
-        // K cache byte offset for head ik2: ik2 * maxSeqLen * HSK * sizeof(float16_t)
         uint32_t k_byte_offset = ik2 * p.maxSeqLen * HSK * 2;
-        coopMatLoadTensorNV(K_T, K, k_byte_offset / 2,
+        coopMatLoadTensorNV(K_T, K, k_byte_offset,
             sliceTensorLayoutNV(tensorLayoutK, k_base, Bc, 0, HSK_pad), tensorViewTranspose);
 
         S = coopMatMulAdd(Qf16, K_T, S);
-
-        // --------------------------------------------------------
-        // Apply causal + sliding-window mask
-        // --------------------------------------------------------
         coopMatPerElementNV(S, S, applyCausalMask, q_base, k_base);
 
-        // Clear pad elements (row>=qLen_in_tile or col>=kvLen_in_tile) to -inf.
         if (Clamp != 0 || (q_base + Br) > p.qLen || (k_base + Bc) > p.kvLen) {
             uint32_t R = (q_base + Br > p.qLen) ? (p.qLen - q_base) : Br;
             uint32_t C = (k_base + Bc > p.kvLen) ? (p.kvLen - k_base) : Bc;
-            coopMatPerElementNV(S, S, replacePadding, ACC_TYPE(NEG_FLT_MAX_OVER_2), R, C);
+            coopMatPerElementNV(S, S, replacePadding, NEG_ACC_MAX_OVER_2, R, C);
         }
 
-        // --------------------------------------------------------
-        // Online softmax update
-        //   rowmax = max_col(S)  ( + FATTN_KQ_MAX_OFFSET for fp16 safety )
-        //   M_new  = max(M_old, rowmax)
-        //   P      = exp(S - M_new)
-        //   eM     = exp(M_old - M_new)
-        //   L_new  = eM * L_old + rowsum(P)
-        //   O_new  = eM * O_old + P × V
-        // --------------------------------------------------------
         coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> rowmax, P, rowsum, eM;
 
         coopMatReduceNV(rowmax, S, gl_CooperativeMatrixReduceRowNV, maxReduce);
         rowmax += coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(FATTN_KQ_MAX_OFFSET);
 
         coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator> Mold = M;
-        coopMatPerElementNV(M,  rowmax,    Max, Mold);
-        coopMatPerElementNV(P,  S - M,     Exp);
-        coopMatPerElementNV(eM, Mold - M,  Exp);
+        coopMatPerElementNV(M, rowmax, Max, Mold);
+        coopMatPerElementNV(P, S - M, Exp);
+        coopMatPerElementNV(eM, Mold - M, Exp);
 
-        // Re-clear padding of P to 0 so it doesn't contribute to rowsum / PV.
         if (Clamp != 0 || (q_base + Br) > p.qLen || (k_base + Bc) > p.kvLen) {
             uint32_t R = (q_base + Br > p.qLen) ? (p.qLen - q_base) : Br;
             uint32_t C = (k_base + Bc > p.kvLen) ? (p.kvLen - k_base) : Bc;
             coopMatPerElementNV(P, P, replacePadding, ACC_TYPE(0.0), R, C);
         }
 
-        coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P_A
-            = coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P);
+        coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> P_A =
+            coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P);
 
-        // rowsum(P) via multiply-by-ones.
-        coopmat<float16_t, gl_ScopeWorkgroup, Bc, Bc, gl_MatrixUseB> Ones
-            = coopmat<float16_t, gl_ScopeWorkgroup, Bc, Bc, gl_MatrixUseB>(1.0);
-        rowsum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0);
-        rowsum = coopMatMulAdd(P_A, Ones, rowsum);
+        coopmat<float16_t, gl_ScopeWorkgroup, Bc, Bc, gl_MatrixUseB> One =
+            coopmat<float16_t, gl_ScopeWorkgroup, Bc, Bc, gl_MatrixUseB>(1.0);
 
-        // Load V tile.
+        rowsum = coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseAccumulator>(0.0);
+        rowsum = coopMatMulAdd(P_A, One, rowsum);
+
         coopmat<float16_t, gl_ScopeWorkgroup, Bc, HSV_pad, gl_MatrixUseB> Vmat;
         uint32_t v_byte_offset = ik2 * p.maxSeqLen * HSV * 2;
-        coopMatLoadTensorNV(Vmat, V, v_byte_offset / 2,
+        coopMatLoadTensorNV(Vmat, V, v_byte_offset,
             sliceTensorLayoutNV(tensorLayoutV, k_base, Bc, 0, HSV_pad));
 
         L = eM * L + rowsum;
 
-        // Smear eM across the HSV dimension to scale O.
         coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> eMdiag;
         coopMatReduceNV(eMdiag, eM, gl_CooperativeMatrixReduceRowNV, smearReduce);
 
         Oacc *= coopmat<float16_t, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(eMdiag);
-        Oacc  = coopMatMulAdd(P_A, Vmat, Oacc);
+        Oacc = coopMatMulAdd(P_A, Vmat, Oacc);
     }
 
-    // ------------------------------------------------------------
-    // Split-K: write partial O + L + M, let reduce shader finalize.
-    // ------------------------------------------------------------
     if (p.k_num > 1) {
-        coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> Od
-            = coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(Oacc);
-
+        coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> Od =
+            coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(Oacc);
         coopMatPerElementNV(Od, Od, storePartialO, q_base, iq2);
-        coopMatPerElementNV(L,  L,  storePartialLMCol0, 0u,                       q_base, iq2);
-        coopMatPerElementNV(M,  M,  storePartialLMCol0, p.qLen * p.numQHeads,     q_base, iq2);
+        coopMatPerElementNV(L, L, storePartialLMCol0, 0u, q_base, iq2);
+        coopMatPerElementNV(M, M, storePartialLMCol0, p.qLen * p.numQHeads, q_base, iq2);
         return;
     }
 
-    // ------------------------------------------------------------
-    // Final finalization for k_num == 1
-    // ------------------------------------------------------------
     coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> Ldiag;
     coopMatReduceNV(Ldiag, L, gl_CooperativeMatrixReduceRowNV, smearReduce);
 
-    // Attention sink: sink logit competes with M in the softmax, per head.
     if (SINK_ENABLE) {
         coopmat<ACC_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> Mr;
         coopMatReduceNV(Mr, M, gl_CooperativeMatrixReduceRowNV, smearReduce);
 
         float sink_val = sinks[iq2];
-
         [[unroll]] for (uint32_t k = 0; k < Ldiag.length(); ++k) {
             ACC_TYPE ms = ACC_TYPE(1.0);
             ACC_TYPE vs = ACC_TYPE(1.0);
             if (sink_val > Mr[k]) {
-                ms = exp(Mr[k] - sink_val);
+                ms = ACC_TYPE(exp(Mr[k] - sink_val));
                 Oacc[k] *= float16_t(ms);
             } else {
-                vs = exp(sink_val - Mr[k]);
+                vs = ACC_TYPE(exp(sink_val - Mr[k]));
             }
             Ldiag[k] = Ldiag[k] * ms + vs;
         }
     }
 
-    // Reciprocal of L (guarded against zero).
     [[unroll]] for (int k = 0; k < Ldiag.length(); ++k) {
         Ldiag[k] = (Ldiag[k] == 0.0) ? ACC_TYPE(0.0) : (ACC_TYPE(1.0) / Ldiag[k]);
     }
 
-    coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> Od
-        = coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(Oacc);
-    Od = coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(Ldiag) * Od;
+    coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator> Od =
+        coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(Oacc);
 
-    // Store result. Output layout: [qLen, numQHeads, HSV]
+    Od = coopmat<D_TYPE, gl_ScopeWorkgroup, Br, HSV_pad, gl_MatrixUseAccumulator>(Ldiag) * Od;
     coopMatPerElementNV(Od, Od, storeFinalO, q_base, iq2);
 }

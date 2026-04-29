@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using IgnisCore.Engine;
 using IgnisCore.Gpu;
 using IgnisCore.Model;
@@ -23,6 +24,7 @@ public sealed class ChatSession : IDisposable
     private readonly float[] _logits;
     private readonly Engine.Sampler _sampler;
     private readonly List<int> _conversationTokens = [];
+    private int[] _samplerHistoryBuffer = [];
     private readonly VisionEncoder? _visionEncoder;
     private bool _disposed;
 
@@ -49,7 +51,19 @@ public sealed class ChatSession : IDisposable
             TopK = options.TopK,
             TopP = options.TopP,
             RepetitionPenalty = options.RepetitionPenalty,
+            RepetitionPenaltyLastN = options.RepetitionPenaltyLastN,
         };
+
+        // Final logit softcapping is monotonic, so Top-K membership is identical
+        // before and after softcap.  When repetition penalty is disabled, the
+        // sampler can apply softcap only to the selected Top-K candidates and
+        // avoid a full 262k-vocab tanh pass per generated token.
+        if (config.FinalLogitSoftcapping is float cap && cap > 0 &&
+            options.TopK > 0 && options.RepetitionPenalty == 1.0f)
+        {
+            _engine.ApplyFinalLogitSoftcapping = false;
+            _sampler.FinalLogitSoftcapping = cap;
+        }
     }
 
     /// <summary>
@@ -64,6 +78,7 @@ public sealed class ChatSession : IDisposable
         var config = ModelConfig.Load(Path.Combine(modelDir, "config.json"));
         Console.WriteLine($"OK (hidden={config.HiddenSize}, layers={config.NumHiddenLayers}, " +
                           $"vocab={config.VocabSize}, gptq={config.IsGptq})");
+        Console.WriteLine($"  Context: max_seq_len={options.MaxSeqLen:N0}, model_max={config.MaxPositionEmbeddings:N0}, sliding_window={config.SlidingWindow:N0}");
         if (config.Vision is { } vc)
             Console.WriteLine($"  Vision: hidden={vc.HiddenSize}, layers={vc.NumHiddenLayers}, " +
                               $"heads={vc.NumAttentionHeads}, patch={vc.PatchSize}, pool={vc.PoolingKernelSize}");
@@ -80,6 +95,8 @@ public sealed class ChatSession : IDisposable
         var ops = new TensorOps(ctx, bufMgr);
         if (options.MinimalBarriers)
             ops.MinimalBarriers = true;
+        if (options.NoDsCache)
+            ops.DisableDescriptorCache();
         Console.WriteLine("OK");
 
         Console.Write("  Loading model weights");
@@ -150,9 +167,12 @@ public sealed class ChatSession : IDisposable
         }
 
         Console.Write("  Creating inference engine... ");
-        var engine = new TransformerEngine(ops, config, weights, options.MaxSeqLen, kvFp16: options.KvFp16);
+        var engine = new TransformerEngine(ops, config, weights, options.MaxSeqLen,
+            kvFp16: options.KvFp16, useTurboQuantKvCache: options.UseTurboQuant);
+        if (engine.PhysicalKvMaxSeqLen != engine.LogicalMaxSeqLen)
+            Console.Write($"[fp16-kv-stride={engine.PhysicalKvMaxSeqLen:N0}] ");
         IgnisCore.Gpu.TensorOps.UseFlashAttnBc32 = options.FaBc32;
-        IgnisCore.Gpu.TensorOps.DecodeSplitK = (uint)Math.Max(0, options.FaDecodeSplitK);
+        IgnisCore.Gpu.TensorOps.DecodeSplitK = (uint)options.FaDecodeSplitK;
         engine.UseCm2 = !options.NoCm2 && ops.Context.NvCoopMat2Supported;
         if (engine.UseCm2)
             Console.Write("[cm2] ");
@@ -193,7 +213,7 @@ public sealed class ChatSession : IDisposable
 
             var tqCache = new TurboQuantKvCache(ops,
                 config.NumHiddenLayers, config.NumKvSharedLayers,
-                config.NumKeyValueHeads, config.HeadDim, options.MaxSeqLen,
+                config.NumKeyValueHeads, config.HeadDim, engine.PhysicalKvMaxSeqLen,
                 options.TqMseBitWidth, false, hdPerLayer, config.LayerTypes,
                 options.KvRotate, seed: 42, fp16Temp: options.KvFp16);
             engine.TqKvCache = tqCache;
@@ -286,9 +306,8 @@ public sealed class ChatSession : IDisposable
         }
         else
         {
-            turnPrompt = _options.RawPrompt ? userMessage : $"<|turn>user\n{userMessage}<turn|>\n<|turn>model\n";
+            turnPrompt = _options.RawPrompt ? userMessage : BuildTextChatPrompt(userMessage);
             int[] inputTokens = _tokenizer.Encode(turnPrompt);
-            Console.Error.WriteLine($"  [TOKENS] count={inputTokens.Length} ids=[{string.Join(",", inputTokens)}]");
             var prefillSw = Stopwatch.StartNew();
             int prefillChunk = 0;
             if (int.TryParse(Environment.GetEnvironmentVariable("IGNIS_PREFILL_CHUNK"), out int pc) && pc > 0)
@@ -315,7 +334,8 @@ public sealed class ChatSession : IDisposable
             _conversationTokens.AddRange(inputTokens);
         }
         var responseTokens = new List<int>();
-        int prevTextLen = 0;
+        var tokenDecoder = _tokenizer.CreateIncrementalDecoder(skipSpecialTokens: false);
+        var displayFormatter = new Gemma4DisplayFormatter();
         var decodeSw = Stopwatch.StartNew();
         bool dumpLogits = Environment.GetEnvironmentVariable("IGNIS_DUMP_LOGITS") is "1";
 
@@ -326,13 +346,12 @@ public sealed class ChatSession : IDisposable
             if (step == 0)
             {
                 // First response token from prefill logits
-                nextToken = _sampler.Sample(_logits, _conversationTokens.ToArray());
+                nextToken = _sampler.Sample(_logits, GetSamplerHistory(responseTokens));
             }
             else
             {
                 _engine.Forward([responseTokens[^1]], _logits);
-                nextToken = _sampler.Sample(_logits,
-                    [.. _conversationTokens, .. responseTokens]);
+                nextToken = _sampler.Sample(_logits, GetSamplerHistory(responseTokens));
             }
 
             if (nextToken == _tokenizer.EosId || nextToken == EndOfTurnId)
@@ -378,15 +397,17 @@ public sealed class ChatSession : IDisposable
                 Console.Error.WriteLine($"  [LOGIT] step={step} tok={nextToken} \"{tokenText}\" top5=[{topStr}] mean={logitMean:F3} std={logitStd:F3} range=[{logitMin:F1},{logitMax:F1}]");
             }
 
-            // Incremental decode: decode all response tokens and emit only new text.
-            // This handles multi-byte UTF-8 sequences split across byte tokens.
-            string fullText = _tokenizer.Decode(responseTokens.ToArray());
-            if (fullText.Length > prevTextLen)
-            {
-                onToken(fullText[prevTextLen..]);
-                prevTextLen = fullText.Length;
-            }
+            string streamedTokenText = tokenDecoder.Decode(nextToken);
+            string displayText = displayFormatter.Append(streamedTokenText);
+            if (displayText.Length > 0)
+                onToken(displayText);
         }
+
+        string decoderTail = tokenDecoder.Flush();
+        string displayTail = displayFormatter.Append(decoderTail) + displayFormatter.Complete();
+        if (displayTail.Length > 0)
+            onToken(displayTail);
+
         decodeSw.Stop();
         if (responseTokens.Count > 0)
         {
@@ -398,6 +419,192 @@ public sealed class ChatSession : IDisposable
         // Record response tokens for multi-turn context
         _conversationTokens.AddRange(responseTokens);
         _conversationTokens.Add(EndOfTurnId); // Close model turn
+    }
+
+    private ReadOnlySpan<int> GetSamplerHistory(List<int> responseTokens)
+    {
+        if (_sampler.RepetitionPenalty == 1.0f || _sampler.RepetitionPenaltyLastN == 0)
+            return default;
+
+        int totalCount = _conversationTokens.Count + responseTokens.Count;
+        int take = _sampler.RepetitionPenaltyLastN > 0
+            ? Math.Min(_sampler.RepetitionPenaltyLastN, totalCount)
+            : totalCount;
+        if (take <= 0)
+            return default;
+
+        if (_samplerHistoryBuffer.Length < take)
+            _samplerHistoryBuffer = new int[take];
+
+        int sourceStart = totalCount - take;
+        for (int i = 0; i < take; i++)
+        {
+            int sourceIndex = sourceStart + i;
+            _samplerHistoryBuffer[i] = sourceIndex < _conversationTokens.Count
+                ? _conversationTokens[sourceIndex]
+                : responseTokens[sourceIndex - _conversationTokens.Count];
+        }
+
+        return _samplerHistoryBuffer.AsSpan(0, take);
+    }
+
+    private string BuildTextChatPrompt(string userMessage)
+    {
+        if (string.IsNullOrWhiteSpace(_options.SystemPrompt) || _conversationTokens.Count != 0)
+            return $"<|turn>user\n{userMessage}<turn|>\n<|turn>model\n";
+
+        return $"<|turn>system\n<|think|>\n{_options.SystemPrompt.Trim()}<turn|>\n<|turn>user\n{userMessage}<turn|>\n<|turn>model\n";
+    }
+
+    private sealed class Gemma4DisplayFormatter
+    {
+        private const string ChannelStart = "<|channel>";
+        private const string ThoughtStart = "<|channel>thought";
+        private const string ChannelEnd = "<channel|>";
+        private const string TurnStart = "<|turn>";
+        private const string TurnEnd = "<turn|>";
+        private const string Think = "<|think|>";
+        private static readonly string[] ControlTokens = [ThoughtStart, ChannelStart, ChannelEnd, TurnStart, TurnEnd, Think];
+
+        private readonly StringBuilder _pending = new();
+        private bool _insideThought;
+        private bool _answerOpen;
+
+        public string Append(string text)
+        {
+            if (text.Length is 0)
+                return string.Empty;
+
+            _pending.Append(text);
+            return Drain(final: false);
+        }
+
+        public string Complete()
+        {
+            string tail = Drain(final: true);
+            if (_insideThought)
+            {
+                _insideThought = false;
+                return tail + "\n</thought>\n\n";
+            }
+            if (_answerOpen)
+            {
+                _answerOpen = false;
+                return tail + "\n</answer>";
+            }
+            return tail;
+        }
+
+        private string Drain(bool final)
+        {
+            var output = new StringBuilder(_pending.Length + 32);
+
+            while (_pending.Length > 0)
+            {
+                string pending = _pending.ToString();
+                if (_insideThought)
+                {
+                    int end = pending.IndexOf(ChannelEnd, StringComparison.Ordinal);
+                    if (end < 0)
+                    {
+                        if (!final && IsPotentialControlPrefix(pending))
+                            break;
+                        output.Append(pending);
+                        _pending.Clear();
+                        break;
+                    }
+
+                    output.Append(pending.AsSpan(0, end));
+                    if (output.Length > 0 && output[^1] != '\n')
+                        output.Append('\n');
+                    output.Append("</thought>\n\n<answer>\n");
+                    _insideThought = false;
+                    _answerOpen = true;
+                    _pending.Remove(0, end + ChannelEnd.Length);
+                    continue;
+                }
+
+                if (pending.StartsWith(ThoughtStart, StringComparison.Ordinal))
+                {
+                    _pending.Remove(0, ThoughtStart.Length);
+                    RemoveLeadingNewline();
+                    output.Append("<thought>\n");
+                    _insideThought = true;
+                    continue;
+                }
+
+                if (pending.StartsWith(ChannelStart, StringComparison.Ordinal) && !pending.StartsWith(ThoughtStart, StringComparison.Ordinal))
+                {
+                    if (!final)
+                        break;
+                    _pending.Remove(0, ChannelStart.Length);
+                    continue;
+                }
+
+                string? control = ControlTokens.FirstOrDefault(token => pending.StartsWith(token, StringComparison.Ordinal));
+                if (control is not null)
+                {
+                    _pending.Remove(0, control.Length);
+                    continue;
+                }
+
+                if (!final && IsPotentialControlPrefix(pending))
+                    break;
+
+                int nextControl = IndexOfNextControlStart(pending);
+                int emitLength = nextControl < 0 ? pending.Length : nextControl;
+                if (emitLength is 0)
+                    emitLength = 1;
+
+                if (!_answerOpen)
+                {
+                    output.Append("<answer>\n");
+                    _answerOpen = true;
+                }
+
+                output.Append(pending.AsSpan(0, emitLength));
+                _pending.Remove(0, emitLength);
+            }
+
+            return output.ToString();
+        }
+
+        private void RemoveLeadingNewline()
+        {
+            if (_pending.Length > 0 && _pending[0] == '\r')
+            {
+                _pending.Remove(0, 1);
+                if (_pending.Length > 0 && _pending[0] == '\n')
+                    _pending.Remove(0, 1);
+            }
+            else if (_pending.Length > 0 && _pending[0] == '\n')
+            {
+                _pending.Remove(0, 1);
+            }
+        }
+
+        private static int IndexOfNextControlStart(string text)
+        {
+            int best = -1;
+            foreach (string token in ControlTokens)
+            {
+                int index = text.IndexOf(token[0]);
+                while (index >= 0)
+                {
+                    if (text.AsSpan(index).StartsWith(token.AsSpan(), StringComparison.Ordinal) || token.StartsWith(text[index..], StringComparison.Ordinal))
+                    {
+                        if (best < 0 || index < best)
+                            best = index;
+                        break;
+                    }
+                    index = text.IndexOf(token[0], index + 1);
+                }
+            }
+            return best;
+        }
+
+        private static bool IsPotentialControlPrefix(string text)
+            => ControlTokens.Any(token => token.StartsWith(text, StringComparison.Ordinal));
     }
 
     /// <summary>

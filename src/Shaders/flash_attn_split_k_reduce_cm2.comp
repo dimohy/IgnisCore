@@ -13,8 +13,9 @@
 //
 // Output buffer layout (final O): [qLen, numQHeads, HSV] float32.
 
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
-layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const uint BLOCK_SIZE = 32;
 
 layout (binding = 0) readonly  buffer Partial { float partial[]; };
 layout (binding = 1) readonly  buffer Sinks   { float sinks[];   };
@@ -31,15 +32,16 @@ layout (push_constant) uniform parameter {
 shared float tmpsh[BLOCK_SIZE];
 
 void main() {
-    // WorkGroupID.x : row index in flattened [qLen * numQHeads] space
-    // WorkGroupID.y : tile of HSV (BLOCK_SIZE columns per WG-y)
-    uint row = gl_WorkGroupID.x;
-    if (row >= p.qLen * p.numQHeads) return;
+    // WorkGroupID.x : q index
+    // WorkGroupID.y : head index
+    // WorkGroupID.z : tile of HSV (BLOCK_SIZE columns per WG-z)
+    uint qIdx = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y;
+    if (qIdx >= p.qLen || head >= p.numQHeads) return;
+
+    uint row = qIdx * p.numQHeads + head;
 
     uint tid = gl_LocalInvocationID.x;
-
-    uint qIdx = row / p.numQHeads;
-    uint head = row % p.numQHeads;
 
     uint lm_base = p.k_num * p.qLen * p.numQHeads * p.HSV;
     uint per_split_lm = p.qLen * p.numQHeads * 2;
@@ -106,7 +108,7 @@ void main() {
     // ------------------------------------------------------------
     // Combine partial O for this row, column tile [gl_WorkGroupID.y * BLOCK_SIZE ..)
     // ------------------------------------------------------------
-    uint d = tid + gl_WorkGroupID.y * BLOCK_SIZE;
+    uint d = tid + gl_WorkGroupID.z * BLOCK_SIZE;
     if (d < p.HSV) {
         float acc = 0.0;
         [[unroll]] for (uint k = 0; k < p.k_num; ++k) {

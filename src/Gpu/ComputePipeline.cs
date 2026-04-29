@@ -13,16 +13,20 @@ public sealed unsafe class ComputePipeline : IDisposable
     private PipelineLayout _pipelineLayout;
     private Pipeline _pipeline;
     private DescriptorPool _descriptorPool;
+    private static int s_nextReplayId;
+    private readonly int _replayId;
     private bool _disposed;
 
     // Sequential descriptor set replay (controlled by TensorOps)
     // Eliminates vkAllocateDescriptorSets + vkUpdateDescriptorSets in decode.
     internal static List<DescriptorSet>? ReplayList;
+    internal static List<int>? ReplayPipelineIds;
     // Parallel list: recorded buffer handles for each descriptor set (for stale-binding detection)
     internal static List<ulong[]>? ReplayBufferHandles;
     internal static int ReplayIdx;
     internal static bool ReplayActive;
     internal static bool ReplayRecording;
+    internal static bool ReplayDesynced;
 
     // Diagnostics: count Allocate/Update calls to verify pairing
     internal static int DiagAllocCount;
@@ -42,10 +46,31 @@ public sealed unsafe class ComputePipeline : IDisposable
         uint pushConstantSize = 0)
     {
         _ctx = ctx;
+        _replayId = System.Threading.Interlocked.Increment(ref s_nextReplayId);
         CreateShaderModule(spirvCode);
         CreateDescriptorSetLayout(bindings);
         CreatePipelineLayout(pushConstantSize);
-        CreatePipeline();
+        CreatePipeline(null, null);
+        CreateDescriptorPool(bindings);
+    }
+
+    /// <summary>
+    /// Construct pipeline with specialization constants injected at VkPipeline creation.
+    /// </summary>
+    public ComputePipeline(
+        VulkanContext ctx,
+        ReadOnlySpan<byte> spirvCode,
+        ReadOnlySpan<DescriptorSetLayoutBinding> bindings,
+        uint pushConstantSize,
+        SpecializationMapEntry[] specMapEntries,
+        byte[] specData)
+    {
+        _ctx = ctx;
+        _replayId = System.Threading.Interlocked.Increment(ref s_nextReplayId);
+        CreateShaderModule(spirvCode);
+        CreateDescriptorSetLayout(bindings);
+        CreatePipelineLayout(pushConstantSize);
+        CreatePipeline(specMapEntries, specData);
         CreateDescriptorPool(bindings);
     }
 
@@ -53,8 +78,18 @@ public sealed unsafe class ComputePipeline : IDisposable
     {
         DiagAllocCount++;
         // Replay mode: return cached descriptor set (skip vkAllocateDescriptorSets)
-        if (ReplayActive && ReplayList is not null && ReplayIdx < ReplayList.Count)
-            return ReplayList[ReplayIdx]; // index advanced in UpdateDescriptorSet
+        if (ReplayActive && ReplayList is not null && ReplayPipelineIds is not null)
+        {
+            if (ReplayIdx < ReplayList.Count && ReplayPipelineIds[ReplayIdx] == _replayId)
+                return ReplayList[ReplayIdx]; // index advanced in UpdateDescriptorSet
+
+            // The decode dispatch sequence changed (for example a split-K or TQ
+            // branch became active). Stop replaying this batch and let TensorOps
+            // clear/re-record the cache after the GPU finishes the current work.
+            ReplayDesynced = true;
+            ReplayActive = false;
+            ReplayRecording = false;
+        }
 
         var layout = _descriptorSetLayout;
         var allocInfo = new DescriptorSetAllocateInfo
@@ -119,16 +154,16 @@ public sealed unsafe class ComputePipeline : IDisposable
             }
             // Mismatch: update recorded handles and perform real vkUpdateDescriptorSets on the cached ds
             DiagReplayMisses++;
-            for (int i = 0; i < bufferBindings.Length; i++)
-                recorded[i] = bufferBindings[i].Buffer.Handle;
-            // Keep recorded.Length if same size; replace otherwise
             if (recorded.Length != bufferBindings.Length)
             {
-                var fresh = new ulong[bufferBindings.Length];
-                for (int i = 0; i < bufferBindings.Length; i++)
-                    fresh[i] = bufferBindings[i].Buffer.Handle;
-                ReplayBufferHandles[ReplayIdx] = fresh;
+                ReplayDesynced = true;
+                ReplayActive = false;
+                ReplayRecording = false;
+                throw new InvalidOperationException(
+                    $"Descriptor replay desynchronized: recorded {recorded.Length} bindings, got {bufferBindings.Length}.");
             }
+            for (int i = 0; i < bufferBindings.Length; i++)
+                recorded[i] = bufferBindings[i].Buffer.Handle;
             ReplayIdx++;
             forceUpdate = true;
         }
@@ -137,6 +172,7 @@ public sealed unsafe class ComputePipeline : IDisposable
         if (!forceUpdate && ReplayRecording && ReplayList is not null && ReplayBufferHandles is not null)
         {
             ReplayList.Add(descriptorSet);
+            ReplayPipelineIds?.Add(_replayId);
             var handles = new ulong[bufferBindings.Length];
             for (int i = 0; i < bufferBindings.Length; i++)
                 handles[i] = bufferBindings[i].Buffer.Handle;
@@ -256,12 +292,56 @@ public sealed unsafe class ComputePipeline : IDisposable
         }
     }
 
-    private void CreatePipeline()
+    private void CreatePipeline(SpecializationMapEntry[]? specEntries, byte[]? specData)
     {
         var entryPoint = "main"u8;
         fixed (byte* pEntryPoint = entryPoint)
         {
-            var stageInfo = new PipelineShaderStageCreateInfo
+            SpecializationInfo specInfo = default;
+            SpecializationInfo* pSpecInfo = null;
+
+            if (specEntries is { Length: > 0 } && specData is { Length: > 0 })
+            {
+                fixed (SpecializationMapEntry* pEntries = specEntries)
+                fixed (byte* pData = specData)
+                {
+                    specInfo = new SpecializationInfo
+                    {
+                        MapEntryCount = (uint)specEntries.Length,
+                        PMapEntries = pEntries,
+                        DataSize = (nuint)specData.Length,
+                        PData = pData,
+                    };
+                    pSpecInfo = &specInfo;
+
+                    var stageInfo = new PipelineShaderStageCreateInfo
+                    {
+                        SType = StructureType.PipelineShaderStageCreateInfo,
+                        Stage = ShaderStageFlags.ComputeBit,
+                        Module = _shaderModule,
+                        PName = pEntryPoint,
+                        PSpecializationInfo = pSpecInfo,
+                    };
+
+                    var pipelineInfo = new ComputePipelineCreateInfo
+                    {
+                        SType = StructureType.ComputePipelineCreateInfo,
+                        Stage = stageInfo,
+                        Layout = _pipelineLayout,
+                    };
+
+                    fixed (Pipeline* pPipeline = &_pipeline)
+                    {
+                        var result = _ctx.Vk.CreateComputePipelines(
+                            _ctx.Device, default, 1, &pipelineInfo, null, pPipeline);
+                        if (result is not Result.Success)
+                            throw new InvalidOperationException($"Compute Pipeline 생성 실패: {result}");
+                    }
+                }
+                return;
+            }
+
+            var stageInfoNoSpec = new PipelineShaderStageCreateInfo
             {
                 SType = StructureType.PipelineShaderStageCreateInfo,
                 Stage = ShaderStageFlags.ComputeBit,
@@ -269,17 +349,17 @@ public sealed unsafe class ComputePipeline : IDisposable
                 PName = pEntryPoint,
             };
 
-            var pipelineInfo = new ComputePipelineCreateInfo
+            var pipelineInfoNoSpec = new ComputePipelineCreateInfo
             {
                 SType = StructureType.ComputePipelineCreateInfo,
-                Stage = stageInfo,
+                Stage = stageInfoNoSpec,
                 Layout = _pipelineLayout,
             };
 
             fixed (Pipeline* pPipeline = &_pipeline)
             {
                 var result = _ctx.Vk.CreateComputePipelines(
-                    _ctx.Device, default, 1, &pipelineInfo, null, pPipeline);
+                    _ctx.Device, default, 1, &pipelineInfoNoSpec, null, pPipeline);
                 if (result is not Result.Success)
                     throw new InvalidOperationException($"Compute Pipeline 생성 실패: {result}");
             }

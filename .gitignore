@@ -7,6 +7,11 @@ models/
 
 # Temporary files
 tmp/
+src/_spv_backup*/
+VP_VULKANINFO_*.json
+
+# Local secrets
+.env
 
 # llama.cpp (reference implementation - not part of this project)
 llama.cpp/
@@ -14,10 +19,10 @@ llama.cpp/
 # Vibe-coding / AI agent artifacts
 AGENTS.md
 PRD.md
+SPECS.md
 .github/agents/
 .github/prompts/
 .github/skills/
-docs/
 
 # IDE
 .vs/

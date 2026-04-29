@@ -30,6 +30,7 @@ public sealed unsafe class TensorOps : IDisposable
 
     // Sequential descriptor set replay for decode
     private readonly List<DescriptorSet> _dsReplayList = [];
+    private readonly List<int> _dsReplayPipelineIds = [];
     private readonly List<ulong[]> _dsReplayBufferHandles = [];
     private bool _dsReplayRecording; // true = first pass, recording DS sequence
     private bool _dsReplayActive;    // true = subsequent passes, replaying
@@ -53,7 +54,33 @@ public sealed unsafe class TensorOps : IDisposable
     public bool DescriptorCacheEnabled
     {
         get => _dsCacheEnabled;
-        set => _dsCacheEnabled = value;
+        set
+        {
+            if (_dsCacheLocked && !value)
+            {
+                _dsCacheEnabled = false;
+                return;
+            }
+            if (_dsCacheLocked && value)
+            {
+                // Locked off: ignore enable attempts.
+                return;
+            }
+            _dsCacheEnabled = value;
+        }
+    }
+
+    private bool _dsCacheLocked;
+
+    /// <summary>
+    /// Permanently disable the descriptor-set replay cache (safety fallback).
+    /// Use when replay desyncs cause IndexOutOfRange during long decodes.
+    /// </summary>
+    public void DisableDescriptorCache()
+    {
+        _dsCacheLocked = true;
+        _dsCacheEnabled = false;
+        InvalidateDescriptorCache();
     }
 
     /// <summary>
@@ -68,6 +95,7 @@ public sealed unsafe class TensorOps : IDisposable
                 pipeline.ResetPool();
         }
         _dsReplayList.Clear();
+        _dsReplayPipelineIds.Clear();
         _dsReplayBufferHandles.Clear();
         _dsReplayActive = false;
         _dsReplayRecording = false;
@@ -75,8 +103,10 @@ public sealed unsafe class TensorOps : IDisposable
         ComputePipeline.ReplayActive = false;
         ComputePipeline.ReplayRecording = false;
         ComputePipeline.ReplayList = null;
+        ComputePipeline.ReplayPipelineIds = null;
         ComputePipeline.ReplayBufferHandles = null;
         ComputePipeline.ReplayIdx = 0;
+        ComputePipeline.ReplayDesynced = false;
     }
 
     public TensorOps(VulkanContext ctx, BufferManager bufferManager)
@@ -354,6 +384,40 @@ public sealed unsafe class TensorOps : IDisposable
     }
 
     /// <summary>
+    /// Fused RmsNorm + Transpose + optional RoPE with dual output: FP32 for
+    /// TurboQuant encode and FP16 for FP16-KV FlashAttention.
+    /// </summary>
+    public void NormTransposeRoPEDualF16(Buffer input, Buffer normWeight, Buffer output, Buffer outputFp16,
+        uint numHeads, uint seqLen, uint headDim, float eps,
+        uint ropeDim, float ropeTheta, uint posOffset,
+        ulong inputSize, ulong normSize, ulong outputSize, ulong outputFp16Size)
+    {
+        var pipeline = GetOrCreatePipeline("norm_transpose_rope_dual_f16", 4, pushConstantSize: 28);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, normWeight, normSize),
+            (2, output, outputSize),
+            (3, outputFp16, outputFp16Size),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[28];
+        MemoryMarshal.Write(pc, numHeads);
+        MemoryMarshal.Write(pc[4..], seqLen);
+        MemoryMarshal.Write(pc[8..], headDim);
+        MemoryMarshal.Write(pc[12..], eps);
+        MemoryMarshal.Write(pc[16..], ropeDim);
+        MemoryMarshal.Write(pc[20..], ropeTheta);
+        MemoryMarshal.Write(pc[24..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 28, numHeads * seqLen, 1, 1);
+        }
+    }
+
+    /// <summary>
     /// Fused RmsNorm + Transpose + RoPE with freq_factors (proportional RoPE).
     /// </summary>
     public void NormTransposeRoPEFF(Buffer input, Buffer normWeight, Buffer output, Buffer freqFactors,
@@ -369,6 +433,41 @@ public sealed unsafe class TensorOps : IDisposable
             (1, normWeight, normSize),
             (2, output, outputSize),
             (3, freqFactors, ffSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        Span<byte> pc = stackalloc byte[28];
+        MemoryMarshal.Write(pc, numHeads);
+        MemoryMarshal.Write(pc[4..], seqLen);
+        MemoryMarshal.Write(pc[8..], headDim);
+        MemoryMarshal.Write(pc[12..], eps);
+        MemoryMarshal.Write(pc[16..], ropeDim);
+        MemoryMarshal.Write(pc[20..], ropeTheta);
+        MemoryMarshal.Write(pc[24..], posOffset);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 28, numHeads * seqLen, 1, 1);
+        }
+    }
+
+    /// <summary>
+    /// Fused RmsNorm + Transpose + proportional RoPE with dual output: FP32 for
+    /// TurboQuant encode and FP16 for FP16-KV FlashAttention.
+    /// </summary>
+    public void NormTransposeRoPEFFDualF16(Buffer input, Buffer normWeight, Buffer output, Buffer freqFactors, Buffer outputFp16,
+        uint numHeads, uint seqLen, uint headDim, float eps,
+        uint ropeDim, float ropeTheta, uint posOffset,
+        ulong inputSize, ulong normSize, ulong outputSize, ulong ffSize, ulong outputFp16Size)
+    {
+        var pipeline = GetOrCreatePipeline("norm_transpose_rope_ff_dual_f16", 5, pushConstantSize: 28);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, input, inputSize),
+            (1, normWeight, normSize),
+            (2, output, outputSize),
+            (3, freqFactors, ffSize),
+            (4, outputFp16, outputFp16Size),
         ];
         pipeline.UpdateDescriptorSet(ds, bindings);
 
@@ -899,7 +998,10 @@ public sealed unsafe class TensorOps : IDisposable
     public void KvCacheCopyFp16(Buffer src, Buffer dst, uint numHeads, uint seqLen,
         uint headDim, uint maxSeqLen, uint posOffset, ulong srcSize, ulong dstSize)
     {
-        var pipeline = GetOrCreatePipeline("kv_cache_copy_fp16", 2, pushConstantSize: 20);
+        var shaderName = Environment.GetEnvironmentVariable("IGNIS_USE_TYPED_FP16_KV_COPY") == "1"
+            ? "kv_cache_copy_fp16"
+            : "kv_cache_copy_fp16_packed";
+        var pipeline = GetOrCreatePipeline(shaderName, 2, pushConstantSize: 20);
         var ds = pipeline.AllocateDescriptorSet();
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
@@ -916,7 +1018,9 @@ public sealed unsafe class TensorOps : IDisposable
         MemoryMarshal.Write(pc[16..], posOffset);
         fixed (byte* pPC = pc)
         {
-            uint total = numHeads * seqLen * headDim;
+            uint total = shaderName == "kv_cache_copy_fp16_packed"
+                ? (numHeads * seqLen * headDim) / 2
+                : numHeads * seqLen * headDim;
             DispatchCompute(pipeline, ds, pPC, 20, (total + 255) / 256, 1, 1);
         }
     }
@@ -935,7 +1039,7 @@ public sealed unsafe class TensorOps : IDisposable
     /// Split-K factor for decode Flash Attention (0 or 1 = disabled). Values 2/4/8 are typical.
     /// Only applies to FP16-KV path, qLen=1.
     /// </summary>
-    public static uint DecodeSplitK { get; set; } = 0;
+    public static uint DecodeSplitK { get; set; } = 16;
 
     public void FlashAttentionPrefillFp16Kv(Buffer q, Buffer kCache, Buffer vCache, Buffer output,
         uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
@@ -976,22 +1080,35 @@ public sealed unsafe class TensorOps : IDisposable
     /// this initial integration — passes a dummy sink binding (not read when
     /// SINK_ENABLE spec constant is 0).
     /// </summary>
-    public void FlashAttentionPrefillCm2(Buffer q, Buffer kCache, Buffer vCache, Buffer output,
+    public void FlashAttentionPrefillCm2(Buffer q, Buffer kCache, Buffer vCache, Buffer output, Buffer scratch, Buffer preserve,
         uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
         float scale, uint slidingWindow, uint posOffset, uint maxSeqLen,
-        ulong qSize, ulong kCacheSize, ulong vCacheSize, ulong outputSize)
+        ulong qSize, ulong kCacheSize, ulong vCacheSize, ulong outputSize, ulong scratchSize, ulong preserveSize)
     {
-        // 5 bindings: Q, K, V, O, Sinks (dummy). 40-byte push constants.
-        var pipeline = GetOrCreatePipeline("flash_attn_prefill_cm2", 5, pushConstantSize: 40);
+        if (headDim != 256 && headDim != 512)
+        {
+            throw new InvalidOperationException("FA-CM2 llama-style shader currently requires headDim=256 or headDim=512.");
+        }
+
+        // 5 bindings: Q, K, V, Sinks (dummy), O. 40-byte push constants.
+        // The shader processes the full 256-wide value vector in one CoopMat2 tile,
+        // matching llama.cpp's flash_attn_cm2 layout instead of the previous chunked
+        // scratch-reload diagnostic path.
+        _ = scratch;
+        _ = preserve;
+        _ = scratchSize;
+        _ = preserveSize;
+
+        var pipeline = GetOrCreateFlashAttentionCm2Pipeline(headDim);
         var ds = pipeline.AllocateDescriptorSet();
-        // Sinks binding is not read when Flags=0; bind Q as harmless placeholder.
+        // Sinks binding is not read when Flags=0; bind Q as a harmless placeholder.
         ReadOnlySpan<(uint, Buffer, ulong)> bindings =
         [
             (0, q, qSize),
             (1, kCache, kCacheSize),
             (2, vCache, vCacheSize),
-            (3, output, outputSize),
-            (4, q, qSize), // dummy sinks
+            (3, q, qSize), // dummy sinks
+            (4, output, outputSize),
         ];
         pipeline.UpdateDescriptorSet(ds, bindings);
 
@@ -1003,18 +1120,141 @@ public sealed unsafe class TensorOps : IDisposable
         MemoryMarshal.Write(pc[16..],  posOffset);
         MemoryMarshal.Write(pc[20..],  maxSeqLen);
         MemoryMarshal.Write(pc[24..],  slidingWindow);
-        MemoryMarshal.Write(pc[28..],  (uint)0);      // split_kv (unused when k_num=1)
+        MemoryMarshal.Write(pc[28..],  kvLen);        // split_kv: full KV range when k_num = 1
         MemoryMarshal.Write(pc[32..],  (uint)1);      // k_num = 1
         MemoryMarshal.Write(pc[36..],  scale);
 
-        // Br=16 default. Dispatch grid: (Tr, numQHeads, 1) workgroups.
-        const uint Br = 16;
+        const uint Br = 64;
         uint Tr = (qLen + Br - 1) / Br;
 
         fixed (byte* pPC = pc)
         {
             DispatchCompute(pipeline, ds, pPC, 40, Tr, numQHeads, 1);
         }
+    }
+
+    /// <summary>
+    /// FlashAttention Prefill using NVIDIA CoopMat2 with Split-K over the KV axis.
+    /// Writes partial O/L/M to <paramref name="partial"/> and reduces into final
+    /// <paramref name="output"/>. Intended for long prefill where one KV pass per
+    /// query tile under-utilizes the GPU.
+    /// </summary>
+    public void FlashAttentionPrefillCm2SplitK(Buffer q, Buffer kCache, Buffer vCache, Buffer partial, Buffer output,
+        uint numQHeads, uint numKvHeads, uint qLen, uint kvLen, uint headDim,
+        float scale, uint slidingWindow, uint posOffset, uint maxSeqLen, uint splitK,
+        ulong qSize, ulong kCacheSize, ulong vCacheSize, ulong partialSize, ulong outputSize)
+    {
+        if (headDim != 256 && headDim != 512)
+            throw new InvalidOperationException("FA-CM2 Split-K shader currently requires headDim=256 or headDim=512.");
+        if (splitK < 2)
+            throw new ArgumentOutOfRangeException(nameof(splitK), "Split-K prefill requires splitK >= 2.");
+
+        var pipeline = GetOrCreateFlashAttentionCm2Pipeline(headDim);
+        var ds = pipeline.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> bindings =
+        [
+            (0, q, qSize),
+            (1, kCache, kCacheSize),
+            (2, vCache, vCacheSize),
+            (3, q, qSize), // dummy sinks
+            (4, partial, partialSize),
+        ];
+        pipeline.UpdateDescriptorSet(ds, bindings);
+
+        const uint Br = 64;
+        const uint Bc = 32;
+        uint tr = (qLen + Br - 1) / Br;
+        uint rawSplitKv = (kvLen + splitK - 1) / splitK;
+        uint splitKv = ((rawSplitKv + Bc - 1) / Bc) * Bc;
+
+        Span<byte> pc = stackalloc byte[40];
+        MemoryMarshal.Write(pc,        numQHeads);
+        MemoryMarshal.Write(pc[4..],   numKvHeads);
+        MemoryMarshal.Write(pc[8..],   qLen);
+        MemoryMarshal.Write(pc[12..],  kvLen);
+        MemoryMarshal.Write(pc[16..],  posOffset);
+        MemoryMarshal.Write(pc[20..],  maxSeqLen);
+        MemoryMarshal.Write(pc[24..],  slidingWindow);
+        MemoryMarshal.Write(pc[28..],  splitKv);
+        MemoryMarshal.Write(pc[32..],  splitK);
+        MemoryMarshal.Write(pc[36..],  scale);
+        fixed (byte* pPC = pc)
+        {
+            DispatchCompute(pipeline, ds, pPC, 40, tr * splitK, numQHeads, 1);
+        }
+
+        InsertBarrier();
+
+        var reduce = GetOrCreatePipeline("flash_attn_split_k_reduce_cm2", 3, pushConstantSize: 20);
+        var dsReduce = reduce.AllocateDescriptorSet();
+        ReadOnlySpan<(uint, Buffer, ulong)> reduceBindings =
+        [
+            (0, partial, partialSize),
+            (1, q, qSize), // dummy sinks
+            (2, output, outputSize),
+        ];
+        reduce.UpdateDescriptorSet(dsReduce, reduceBindings);
+
+        Span<uint> pcReduce = stackalloc uint[5];
+        pcReduce[0] = qLen;
+        pcReduce[1] = numQHeads;
+        pcReduce[2] = headDim;
+        pcReduce[3] = splitK;
+        pcReduce[4] = 0; // sinks disabled
+        fixed (uint* pPC = pcReduce)
+        {
+            DispatchCompute(reduce, dsReduce, pPC, 20,
+                qLen,
+                numQHeads,
+                (headDim + 31) / 32);
+        }
+    }
+
+    private ComputePipeline GetOrCreateFlashAttentionCm2Pipeline(uint headDim)
+    {
+        if (headDim != 256 && headDim != 512)
+            throw new ArgumentOutOfRangeException(nameof(headDim), "FA-CM2 supports headDim=256 or headDim=512.");
+
+        string key = $"flash_attn_prefill_cm2_h{headDim}";
+        if (_pipelines.TryGetValue(key, out var existing))
+            return existing;
+
+        var spirv = LoadShader("IgnisCore.Shaders.flash_attn_prefill_cm2.spv");
+
+        Span<DescriptorSetLayoutBinding> layoutBindings = new DescriptorSetLayoutBinding[5];
+        for (int i = 0; i < layoutBindings.Length; i++)
+        {
+            layoutBindings[i] = new DescriptorSetLayoutBinding
+            {
+                Binding = (uint)i,
+                DescriptorType = DescriptorType.StorageBuffer,
+                DescriptorCount = 1,
+                StageFlags = ShaderStageFlags.ComputeBit,
+            };
+        }
+
+        // Spec constant map: id=0 Br, id=1 Bc, id=2 HSK, id=3 HSV, id=4 Clamp, id=5 Flags.
+        var specEntries = new SpecializationMapEntry[]
+        {
+            new() { ConstantID = 0, Offset = 0,  Size = 4 },
+            new() { ConstantID = 1, Offset = 4,  Size = 4 },
+            new() { ConstantID = 2, Offset = 8,  Size = 4 },
+            new() { ConstantID = 3, Offset = 12, Size = 4 },
+            new() { ConstantID = 4, Offset = 16, Size = 4 },
+            new() { ConstantID = 5, Offset = 20, Size = 4 },
+        };
+
+        var specData = new byte[24];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(0), 64u);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(4), 32u);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(8), headDim);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(12), headDim);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(16), 0u);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(20), 0u);
+
+        var pipeline = new ComputePipeline(_ctx, spirv, layoutBindings, 40, specEntries, specData);
+        _pipelines[key] = pipeline;
+        return pipeline;
     }
 
     /// <summary>
@@ -1658,11 +1898,15 @@ public sealed unsafe class TensorOps : IDisposable
             (2, c,        sizeC),
         ];
 
-        const uint BM = 128u;
-        const uint BN = 256u;
         uint shaderM = N;
         uint shaderN = M;
-        uint paddedN = ((shaderN + BN - 1) / BN) * BN;
+
+        // Select l/m/s pipeline variant based on matrix dimensions
+        // (matches llama.cpp tile-size selection for legacy quants)
+        uint tileBM, tileBN;
+        var pipeline = SelectCm2Pipeline(shaderM, shaderN, out tileBM, out tileBN);
+
+        uint paddedN = ((shaderN + tileBN - 1) / tileBN) * tileBN;
 
         Span<uint> pc = stackalloc uint[7];
         pc[0] = shaderM;
@@ -1673,16 +1917,97 @@ public sealed unsafe class TensorOps : IDisposable
         pc[5] = shaderM;           // stride_d: output row stride (transposed store)
         pc[6] = paddedN;
 
-        var pipeline = GetOrCreatePipeline("gemm_q8_0_cm2", 3, pushConstantSize: 28);
         var ds = pipeline.AllocateDescriptorSet();
         pipeline.UpdateDescriptorSet(ds, bindings);
         fixed (uint* pPC = pc)
         {
             DispatchCompute(pipeline, ds, pPC, 28,
-                (shaderM + BM - 1) / BM,
-                (shaderN + BN - 1) / BN,
+                (shaderM + tileBM - 1) / tileBM,
+                (shaderN + tileBN - 1) / tileBN,
                 1);
         }
+    }
+
+    /// <summary>
+    /// Select the appropriate CM2 GEMM pipeline variant (l/m/s) based on matrix dims.
+    /// Creates the pipeline on first use with specialization constants matching llama.cpp.
+    /// </summary>
+    private ComputePipeline SelectCm2Pipeline(uint shaderM, uint shaderN, out uint tileBM, out uint tileBN)
+    {
+        // Large:  BM=128, BN=256, BK=64,  enable_smaller_matrices=true
+        // Medium: BM=128, BN=128, BK=64,  enable_smaller_matrices=true
+        // Small:  BM=32,  BN=64,  BK=128, enable_smaller_matrices=false
+        string variant;
+        if (shaderM >= 128 && shaderN >= 256)
+        {
+            variant = "gemm_q8_0_cm2_l";
+            tileBM = 128;
+            tileBN = 256;
+        }
+        else if (shaderM >= 128 && shaderN >= 128)
+        {
+            variant = "gemm_q8_0_cm2_m";
+            tileBM = 128;
+            tileBN = 128;
+        }
+        else
+        {
+            variant = "gemm_q8_0_cm2_s";
+            tileBM = 32;
+            tileBN = 64;
+        }
+
+        if (_pipelines.TryGetValue(variant, out var existing))
+            return existing;
+
+        // Build spec constants: [BM, BN, BK, enable_smaller_matrices]
+        var (specBM, specBN, specBK, specSmaller) = variant switch
+        {
+            "gemm_q8_0_cm2_l" => (128u, 256u, 64u, 1u),
+            "gemm_q8_0_cm2_m" => (128u, 128u, 64u, 1u),
+            _ =>                 (32u,  64u,  128u, 0u),
+        };
+
+        return GetOrCreateCm2Pipeline(variant, specBM, specBN, specBK, specSmaller);
+    }
+
+    private ComputePipeline GetOrCreateCm2Pipeline(string name, uint bm, uint bn, uint bk, uint enableSmaller)
+    {
+        if (_pipelines.TryGetValue(name, out var existing))
+            return existing;
+
+        var spirv = LoadShader("IgnisCore.Shaders.gemm_q8_0_cm2.spv");
+
+        Span<DescriptorSetLayoutBinding> layoutBindings = new DescriptorSetLayoutBinding[3];
+        for (int i = 0; i < 3; i++)
+        {
+            layoutBindings[i] = new DescriptorSetLayoutBinding
+            {
+                Binding = (uint)i,
+                DescriptorType = DescriptorType.StorageBuffer,
+                DescriptorCount = 1,
+                StageFlags = ShaderStageFlags.ComputeBit,
+            };
+        }
+
+        // Spec constant map: id=0 BM, id=1 BN, id=2 BK, id=3 enable_smaller_matrices
+        var specEntries = new SpecializationMapEntry[]
+        {
+            new() { ConstantID = 0, Offset = 0,  Size = 4 },
+            new() { ConstantID = 1, Offset = 4,  Size = 4 },
+            new() { ConstantID = 2, Offset = 8,  Size = 4 },
+            new() { ConstantID = 3, Offset = 12, Size = 4 },
+        };
+
+        var specData = new byte[16];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(0),  bm);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(4),  bn);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(8),  bk);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(specData.AsSpan(12), enableSmaller);
+
+        var pipeline = new ComputePipeline(_ctx, spirv, layoutBindings, 28, specEntries, specData);
+        _pipelines[name] = pipeline;
+        return pipeline;
     }
 
     /// <summary>
@@ -2113,6 +2438,7 @@ public sealed unsafe class TensorOps : IDisposable
             ComputePipeline.ReplayActive = true;
             ComputePipeline.ReplayRecording = false;
             ComputePipeline.ReplayList = _dsReplayList;
+            ComputePipeline.ReplayPipelineIds = _dsReplayPipelineIds;
             ComputePipeline.ReplayBufferHandles = _dsReplayBufferHandles;
             ComputePipeline.ReplayIdx = 0;
             _dsReplayActive = true;
@@ -2123,6 +2449,7 @@ public sealed unsafe class TensorOps : IDisposable
             ComputePipeline.ReplayActive = false;
             ComputePipeline.ReplayRecording = true;
             ComputePipeline.ReplayList = _dsReplayList;
+            ComputePipeline.ReplayPipelineIds = _dsReplayPipelineIds;
             ComputePipeline.ReplayBufferHandles = _dsReplayBufferHandles;
             ComputePipeline.ReplayIdx = 0;
             _dsReplayActive = false;
@@ -2133,6 +2460,7 @@ public sealed unsafe class TensorOps : IDisposable
             ComputePipeline.ReplayActive = false;
             ComputePipeline.ReplayRecording = false;
             ComputePipeline.ReplayList = null;
+            ComputePipeline.ReplayPipelineIds = null;
             ComputePipeline.ReplayBufferHandles = null;
             _dsReplayActive = false;
             _dsReplayRecording = false;
@@ -2141,6 +2469,7 @@ public sealed unsafe class TensorOps : IDisposable
         ComputePipeline.DiagUpdateCount = 0;
         ComputePipeline.DiagReplayHits = 0;
         ComputePipeline.DiagReplayMisses = 0;
+        ComputePipeline.ReplayDesynced = false;
     }
 
     /// <summary>
@@ -2163,7 +2492,9 @@ public sealed unsafe class TensorOps : IDisposable
             CommandBufferCount = 1,
             PCommandBuffers = &cmd,
         };
-        _ctx.Vk.QueueSubmit(_ctx.ComputeQueue, 1, &submitInfo, default);
+        var result = _ctx.Vk.QueueSubmit(_ctx.ComputeQueue, 1, &submitInfo, default);
+        if (result is not Result.Success)
+            throw new InvalidOperationException($"QueueSubmit failed: {result}");
 
         // Track submitted CB for cleanup
         _submittedCmds.Add(cmd);
@@ -2216,6 +2547,40 @@ public sealed unsafe class TensorOps : IDisposable
         _ctx.Vk.CmdCopyBuffer(_batchCmd, src, dst, 1, &copyRegion);
 
         // Barrier: transfer writes visible to subsequent shader reads
+        var barrier2 = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier,
+            SrcAccessMask = AccessFlags.TransferWriteBit,
+            DstAccessMask = AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit,
+        };
+        _ctx.Vk.CmdPipelineBarrier(_batchCmd,
+            PipelineStageFlags.TransferBit,
+            PipelineStageFlags.ComputeShaderBit,
+            0, 1, &barrier2, 0, null, 0, null);
+    }
+
+    /// <summary>
+    /// Fill a GPU buffer within the current batch command buffer.
+    /// Useful for diagnostics and for clearing scratch outputs before partial-write tests.
+    /// </summary>
+    public void FillBufferInBatch(Buffer dst, ulong size, uint data = 0)
+    {
+        if (!_batchActive)
+            throw new InvalidOperationException("FillBufferInBatch requires active batch");
+
+        var barrier = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier,
+            SrcAccessMask = AccessFlags.ShaderWriteBit,
+            DstAccessMask = AccessFlags.TransferWriteBit,
+        };
+        _ctx.Vk.CmdPipelineBarrier(_batchCmd,
+            PipelineStageFlags.ComputeShaderBit,
+            PipelineStageFlags.TransferBit,
+            0, 1, &barrier, 0, null, 0, null);
+
+        _ctx.Vk.CmdFillBuffer(_batchCmd, dst, 0, size, data);
+
         var barrier2 = new MemoryBarrier
         {
             SType = StructureType.MemoryBarrier,
@@ -2288,8 +2653,12 @@ public sealed unsafe class TensorOps : IDisposable
         };
 
         var gpuStart = System.Diagnostics.Stopwatch.GetTimestamp();
-        _ctx.Vk.QueueSubmit(_ctx.ComputeQueue, 1, &submitInfo, default);
-        _ctx.Vk.QueueWaitIdle(_ctx.ComputeQueue);
+        var result = _ctx.Vk.QueueSubmit(_ctx.ComputeQueue, 1, &submitInfo, default);
+        if (result is not Result.Success)
+            throw new InvalidOperationException($"QueueSubmit failed: {result}");
+        result = _ctx.Vk.QueueWaitIdle(_ctx.ComputeQueue);
+        if (result is not Result.Success)
+            throw new InvalidOperationException($"QueueWaitIdle failed: {result}");
         var gpuEnd = System.Diagnostics.Stopwatch.GetTimestamp();
 
         LastGpuExecuteMs = (gpuEnd - gpuStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -2307,11 +2676,25 @@ public sealed unsafe class TensorOps : IDisposable
         _submittedCmds.Clear();
         _ctx.Vk.FreeCommandBuffers(_ctx.Device, _ctx.CommandPool, 1, &cmd);
 
-        // Reset descriptor pools for all pipelines at once (skip when caching)
-        if (!_dsCacheEnabled)
+        bool replayIncomplete = _dsReplayActive && ComputePipeline.ReplayIdx != _dsReplayList.Count;
+        bool replayDesynced = ComputePipeline.ReplayDesynced || replayIncomplete;
+
+        // Reset descriptor pools for all pipelines at once. Normally descriptor
+        // caching keeps pools alive, but if replay desynced we must drop the old
+        // sequence and re-record from scratch on the next decode token.
+        if (!_dsCacheEnabled || replayDesynced)
         {
             foreach (var pipeline in _pipelines.Values)
                 pipeline.ResetPool();
+        }
+
+        if (replayDesynced)
+        {
+            _dsReplayList.Clear();
+            _dsReplayPipelineIds.Clear();
+            _dsReplayBufferHandles.Clear();
+            _dsReplayActive = false;
+            _dsReplayRecording = false;
         }
 
         LastDsCacheHits = _dsReplayActive ? ComputePipeline.ReplayIdx : 0;
@@ -2329,6 +2712,8 @@ public sealed unsafe class TensorOps : IDisposable
         // Disable replay state after batch
         ComputePipeline.ReplayActive = false;
         ComputePipeline.ReplayRecording = false;
+        ComputePipeline.ReplayPipelineIds = null;
+        ComputePipeline.ReplayDesynced = false;
 
         var cleanupEnd = System.Diagnostics.Stopwatch.GetTimestamp();
         LastCleanupMs = (cleanupEnd - cleanupStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -2418,8 +2803,12 @@ public sealed unsafe class TensorOps : IDisposable
             CommandBufferCount = 1,
             PCommandBuffers = &singleCmd,
         };
-        _ctx.Vk.QueueSubmit(_ctx.ComputeQueue, 1, &submitInfo, default);
-        _ctx.Vk.QueueWaitIdle(_ctx.ComputeQueue);
+        var result = _ctx.Vk.QueueSubmit(_ctx.ComputeQueue, 1, &submitInfo, default);
+        if (result is not Result.Success)
+            throw new InvalidOperationException($"QueueSubmit failed: {result}");
+        result = _ctx.Vk.QueueWaitIdle(_ctx.ComputeQueue);
+        if (result is not Result.Success)
+            throw new InvalidOperationException($"QueueWaitIdle failed: {result}");
 
         _ctx.Vk.FreeCommandBuffers(_ctx.Device, _ctx.CommandPool, 1, &singleCmd);
         pipeline.FreeDescriptorSet(ds);

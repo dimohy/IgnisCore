@@ -162,6 +162,13 @@ public sealed class TurboQuantKvCache : IDisposable
     /// <summary>Whether a layer is SWA (uses FP32 KvCache, not TurboQuant).</summary>
     public bool IsSwaLayer(int layer) => _isSwaLayer[layer];
 
+    /// <summary>Whether this layer resolves to a compressed TurboQuant KV cache.</summary>
+    public bool UsesTurboQuantLayer(int layer)
+    {
+        int cacheIdx = _layerToCache[layer];
+        return !_isSwaLayer[cacheIdx];
+    }
+
     /// <summary>
     /// Encode K/V vectors to compressed cache (GPU-side, within batch).
     /// kBuf/vBuf: [numKvHeads, seqLen, headDim] layout (post-RoPE).

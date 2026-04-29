@@ -142,7 +142,12 @@ public sealed class Tokenizer
     /// <summary>
     /// 토큰 ID 시퀀스를 텍스트로 디코딩한다.
     /// </summary>
-    public string Decode(ReadOnlySpan<int> tokenIds)
+    public string Decode(ReadOnlySpan<int> tokenIds) => Decode(tokenIds, skipSpecialTokens: true);
+
+    /// <summary>
+    /// Decode token IDs to text, optionally preserving special/control tokens.
+    /// </summary>
+    public string Decode(ReadOnlySpan<int> tokenIds, bool skipSpecialTokens)
     {
         var sb = new StringBuilder();
         var pendingBytes = new List<byte>();
@@ -151,7 +156,7 @@ public sealed class Tokenizer
         {
             if (id < 0 || id >= _vocab.Length)
                 continue;
-            if (_specialTokenIds.Contains(id))
+            if (skipSpecialTokens && _specialTokenIds.Contains(id))
                 continue;
 
             var piece = _vocab[id];
@@ -182,6 +187,71 @@ public sealed class Tokenizer
         // ▁ → 공백 변환, 선행 공백 제거
         var result = sb.ToString().Replace('▁', ' ');
         return result.Length > 0 && result[0] is ' ' ? result[1..] : result;
+    }
+
+    public IncrementalDecoder CreateIncrementalDecoder(bool skipSpecialTokens = true)
+        => new(this, skipSpecialTokens);
+
+    public sealed class IncrementalDecoder
+    {
+        private readonly Tokenizer _tokenizer;
+        private readonly bool _skipSpecialTokens;
+        private readonly List<byte> _pendingBytes = [];
+        private bool _hasEmittedText;
+
+        internal IncrementalDecoder(Tokenizer tokenizer, bool skipSpecialTokens)
+        {
+            _tokenizer = tokenizer;
+            _skipSpecialTokens = skipSpecialTokens;
+        }
+
+        public string Decode(int tokenId)
+        {
+            if (tokenId < 0 || tokenId >= _tokenizer._vocab.Length)
+                return string.Empty;
+            if (_skipSpecialTokens && _tokenizer._specialTokenIds.Contains(tokenId))
+                return string.Empty;
+
+            string piece = _tokenizer._vocab[tokenId];
+
+            if (piece.Length is 6 && piece.StartsWith("<0x", StringComparison.Ordinal) && piece.EndsWith('>'))
+            {
+                var hex = piece.AsSpan(3, 2);
+                if (byte.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out var b))
+                    _pendingBytes.Add(b);
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(piece.Length + _pendingBytes.Count);
+            if (_pendingBytes.Count > 0)
+            {
+                sb.Append(Encoding.UTF8.GetString(_pendingBytes.ToArray()));
+                _pendingBytes.Clear();
+            }
+
+            sb.Append(piece);
+            return NormalizeChunk(sb.ToString());
+        }
+
+        public string Flush()
+        {
+            if (_pendingBytes.Count is 0)
+                return string.Empty;
+
+            string value = Encoding.UTF8.GetString(_pendingBytes.ToArray());
+            _pendingBytes.Clear();
+            return NormalizeChunk(value);
+        }
+
+        private string NormalizeChunk(string value)
+        {
+            value = value.Replace('▁', ' ');
+            if (!_hasEmittedText && value.Length > 0 && value[0] is ' ')
+                value = value[1..];
+            if (value.Length > 0)
+                _hasEmittedText = true;
+            return value;
+        }
     }
 
     public string IdToToken(int id) =>

@@ -15,6 +15,7 @@ public sealed class KvCache : IDisposable
     private readonly LayerCache[] _ownCaches;      // 자체 KV 버퍼를 가진 레이어의 캐시
     private readonly int[] _layerToCache;           // 레이어 인덱스 → 실제 캐시 인덱스 매핑
     private readonly bool[] _isSharedLayer;         // KV 공유 레이어 여부
+    private readonly bool[] _hasOwnCache;           // 비공유 캐시에 실제 버퍼가 할당되었는지 여부
     private bool _disposed;
 
     public int NumLayers { get; }
@@ -30,10 +31,11 @@ public sealed class KvCache : IDisposable
     /// <param name="headDimPerLayer">레이어별 head_dim (sliding vs full)</param>
     /// <param name="layerTypes">레이어 타입 배열 ("sliding_attention" or "full_attention")</param>
     /// <param name="useFp16">KV cache를 FP16(uint16)로 저장하여 메모리/BW 반감</param>
+    /// <param name="skipLayerCache">true인 비공유 레이어는 표준 KV 버퍼를 할당하지 않음</param>
     public KvCache(BufferManager bufferManager, int numHiddenLayers, int numKvSharedLayers,
         int numKvHeads, int headDim, int maxSeqLen,
         int[]? headDimPerLayer = null, string[]? layerTypes = null,
-        bool useFp16 = false)
+        bool useFp16 = false, bool[]? skipLayerCache = null)
     {
         _bufferManager = bufferManager;
         NumLayers = numHiddenLayers;
@@ -68,15 +70,23 @@ public sealed class KvCache : IDisposable
 
         // 비공유 레이어만 버퍼 할당
         _ownCaches = new LayerCache[firstShared];
+        _hasOwnCache = new bool[firstShared];
         int elemSize = useFp16 ? sizeof(ushort) : sizeof(float);
         for (int i = 0; i < firstShared; i++)
         {
+            if (skipLayerCache is not null && i < skipLayerCache.Length && skipLayerCache[i])
+            {
+                _ownCaches[i] = default;
+                continue;
+            }
+
             int hd = headDimPerLayer?[i] ?? headDim;
             ulong cacheSize = (ulong)(numKvHeads * maxSeqLen * hd * elemSize);
             var (kBuf, kMem) = bufferManager.CreateDeviceBuffer(cacheSize);
             var (vBuf, vMem) = bufferManager.CreateDeviceBuffer(cacheSize);
             _ownCaches[i] = new LayerCache(kBuf, kMem, vBuf, vMem, (uint)numKvHeads,
                 (uint)hd, (uint)maxSeqLen, cacheSize);
+            _hasOwnCache[i] = true;
         }
     }
 
@@ -87,6 +97,8 @@ public sealed class KvCache : IDisposable
         GetLayerCache(int layer)
     {
         int cacheIdx = _layerToCache[layer];
+        if (cacheIdx < _hasOwnCache.Length && !_hasOwnCache[cacheIdx])
+            throw new InvalidOperationException($"Layer {layer} does not have a standard KV cache buffer.");
         var c = _ownCaches[cacheIdx];
         return (c.KBuffer, c.VBuffer, c.NumKvHeads, c.HeadDim, c.MaxSeqLen, c.CacheSize);
     }
@@ -108,6 +120,8 @@ public sealed class KvCache : IDisposable
 
         foreach (var layer in _ownCaches)
         {
+            if (layer.KBuffer.Handle == 0)
+                continue;
             _bufferManager.DestroyBuffer(layer.KBuffer, layer.KMemory);
             _bufferManager.DestroyBuffer(layer.VBuffer, layer.VMemory);
         }

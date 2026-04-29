@@ -32,6 +32,8 @@ public sealed unsafe class TransformerEngine : IDisposable
     private readonly float _perLayerInputScale;
     private readonly float _perLayerModelProjectionScale;
     private readonly int _perLayerDim;  // hidden_size_per_layer_input (256)
+    private readonly int[] _mlpIntermediateSizes;
+    private readonly int _maxMlpIntermediateSize;
     private readonly bool _cpuEmbedding; // true if embed_tokens is on CPU (too large for VRAM)
     private readonly bool _fp16Embedding; // true if embed_tokens is FP16 on GPU
     private readonly bool _bf16Embedding; // true if embed_tokens is BF16 on GPU
@@ -39,6 +41,7 @@ public sealed unsafe class TransformerEngine : IDisposable
     private readonly float[] _layerScalars; // cached per-layer scalar values
     private readonly bool _hasFreqFactors; // true if rope_freqs.weight exists (GGUF proportional RoPE)
     private bool _disposed;
+    private bool _fp16KvNeedsFirstDecodeIsolation;
 
     // Reusable scratch GPU buffers (allocated for max sequence length)
     private ScratchBuffers _scratch;
@@ -60,17 +63,22 @@ public sealed unsafe class TransformerEngine : IDisposable
     public bool DebugDumpNorms { get; set; } = false; // dump hidden state norms per layer
     public bool UseCm2 { get; set; } = false;          // route prefill GEMMs to CoopMat2 Q8_0 path
     public bool UseFaCm2 { get; set; } = false;        // route prefill FlashAttn to CoopMat2 path
+    public bool ApplyFinalLogitSoftcapping { get; set; } = true;
     public TensorOps Ops => _ops;
+    public int LogicalMaxSeqLen { get; }
+    public int PhysicalKvMaxSeqLen { get; }
     public double LastPerLayerCpuMs { get; private set; }
     public double LastDownloadMs { get; private set; }
 
-    public TransformerEngine(TensorOps ops, ModelConfig config, ModelWeights weights, int maxSeqLen = 2048, bool kvFp16 = false)
+    public TransformerEngine(TensorOps ops, ModelConfig config, ModelWeights weights, int maxSeqLen = 2048, bool kvFp16 = false, bool useTurboQuantKvCache = false)
     {
         _ops = ops;
         _buf = ops.BufferManager;
         _config = config;
         _weights = weights;
         _isGptq = config.IsGptq;
+        LogicalMaxSeqLen = maxSeqLen;
+        PhysicalKvMaxSeqLen = ComputeSafeFp16KvStride(maxSeqLen, kvFp16);
 
         // Determine tensor name prefix
         _tensorPrefix = weights.HasTensor("model.language_model.embed_tokens.weight")
@@ -95,6 +103,8 @@ public sealed unsafe class TransformerEngine : IDisposable
         _hasPerLayerInput = _perLayerDim > 0;
         _perLayerInputScale = MathF.Pow(2.0f, -0.5f); // 2^(-0.5) = 0.7071
         _perLayerModelProjectionScale = MathF.Pow(config.HiddenSize, -0.5f); // 1/sqrt(hidden_size)
+        _mlpIntermediateSizes = ResolveMlpIntermediateSizes(config, weights, _tensorPrefix);
+        _maxMlpIntermediateSize = _mlpIntermediateSizes.Max();
 
         // Determine per-layer head_dim (sliding -> head_dim, full -> global_head_dim)
         int[] headDimPerLayer = new int[config.NumHiddenLayers];
@@ -107,11 +117,25 @@ public sealed unsafe class TransformerEngine : IDisposable
             headDimPerLayer[i] = isFull ? globalHd : config.HeadDim;
         }
 
+        bool[]? skipStandardKvCache = null;
+        if (useTurboQuantKvCache)
+        {
+            skipStandardKvCache = new bool[config.NumHiddenLayers];
+            int firstShared = config.NumHiddenLayers - config.NumKvSharedLayers;
+            for (int i = 0; i < firstShared; i++)
+            {
+                skipStandardKvCache[i] = config.LayerTypes is not null &&
+                    i < config.LayerTypes.Length &&
+                    config.LayerTypes[i] == "full_attention";
+            }
+        }
+
         _kvCache = new KvCache(_buf, config.NumHiddenLayers, config.NumKvSharedLayers,
-            config.NumKeyValueHeads, config.HeadDim, maxSeqLen,
-            headDimPerLayer, config.LayerTypes, useFp16: kvFp16);
+            config.NumKeyValueHeads, config.HeadDim, PhysicalKvMaxSeqLen,
+            headDimPerLayer, config.LayerTypes, useFp16: kvFp16,
+            skipLayerCache: skipStandardKvCache);
         _kvFp16 = kvFp16;
-        _scratch = AllocateScratchBuffers(config, maxSeqLen, globalHd);
+        _scratch = AllocateScratchBuffers(config, maxSeqLen, globalHd, _maxMlpIntermediateSize);
 
         // Create all-ones buffer for V norm (max head_dim size)
         int maxHd = Math.Max(config.HeadDim, globalHd);
@@ -139,6 +163,66 @@ public sealed unsafe class TransformerEngine : IDisposable
                 _layerScalars[i] = 1.0f;
             }
         }
+    }
+
+    /// <summary>
+    /// Returns the physical row stride used by FP16 KV buffers. Keep this identical
+    /// to the logical context length; exact-stride NVIDIA Vulkan hazards are handled
+    /// with command-buffer isolation instead of hidden KV stride padding.
+    /// </summary>
+    public static int ComputeSafeFp16KvStride(int logicalMaxSeqLen, bool kvFp16)
+    {
+        return logicalMaxSeqLen;
+    }
+
+    private static bool NeedsFp16KvFullAttentionIsolation(int logicalMaxSeqLen, int physicalKvMaxSeqLen, bool kvFp16)
+    {
+        if (!kvFp16 || physicalKvMaxSeqLen != logicalMaxSeqLen)
+            return false;
+
+        // NVIDIA Vulkan FP16 KV can device-lost on full_attention command-buffer
+        // boundaries for exact logical strides. Keep the physical stride unchanged
+        // and isolate full_attention batches instead of adding hidden padding.
+        return logicalMaxSeqLen <= 4160 || logicalMaxSeqLen == 8192;
+    }
+
+    private static bool NeedsFp16KvFullAttentionDecodeIsolation(int logicalMaxSeqLen, int physicalKvMaxSeqLen, bool kvFp16, bool hasTurboQuantCache)
+    {
+        _ = hasTurboQuantCache;
+        if (!kvFp16 || physicalKvMaxSeqLen != logicalMaxSeqLen)
+            return false;
+
+        // NVIDIA Vulkan FP16 KV exact-stride hazards can also appear during
+        // decode when TurboQuant decompresses into exact-stride FP16 temp KV.
+        return logicalMaxSeqLen <= 4160 || logicalMaxSeqLen == 8192;
+    }
+
+    private static int[] ResolveMlpIntermediateSizes(ModelConfig config, ModelWeights weights, string tensorPrefix)
+    {
+        int[] sizes = new int[config.NumHiddenLayers];
+        for (int layer = 0; layer < sizes.Length; layer++)
+        {
+            string gateName = $"{tensorPrefix}layers.{layer}.mlp.gate_proj.weight";
+            var gate = weights.GetTensor(gateName);
+            if (gate.Shape.Length < 2 || gate.Shape[0] <= 0)
+                throw new InvalidOperationException($"Invalid MLP gate tensor shape for layer {layer}: {string.Join("x", gate.Shape)}");
+
+            int intermediateSize = gate.Shape[0];
+
+            string upName = $"{tensorPrefix}layers.{layer}.mlp.up_proj.weight";
+            var up = weights.GetTensor(upName);
+            if (up.Shape.Length < 2 || up.Shape[0] != intermediateSize)
+                throw new InvalidOperationException($"MLP up tensor shape mismatch for layer {layer}: gate={string.Join("x", gate.Shape)}, up={string.Join("x", up.Shape)}");
+
+            string downName = $"{tensorPrefix}layers.{layer}.mlp.down_proj.weight";
+            var down = weights.GetTensor(downName);
+            if (down.Shape.Length < 2 || down.Shape[1] != intermediateSize)
+                throw new InvalidOperationException($"MLP down tensor shape mismatch for layer {layer}: gate={string.Join("x", gate.Shape)}, down={string.Join("x", down.Shape)}");
+
+            sizes[layer] = intermediateSize;
+        }
+
+        return sizes;
     }
 
     /// <summary>
@@ -318,15 +402,55 @@ public sealed unsafe class TransformerEngine : IDisposable
         // Fewer splits = less QueueSubmit+AllocCB overhead (~55μs each).
         // 3 splits is optimal: enough pipelining, minimal overhead.
         int splitInterval = Math.Max(1, maxLayersToRun / 3);
+        bool fp16KvFullAttentionIsolation = NeedsFp16KvFullAttentionIsolation(LogicalMaxSeqLen, PhysicalKvMaxSeqLen, _kvFp16);
+        bool fp16KvFullAttentionDecodeIsolation = NeedsFp16KvFullAttentionDecodeIsolation(LogicalMaxSeqLen, PhysicalKvMaxSeqLen, _kvFp16, TqKvCache is not null);
+        string exact8192PrefillIsolation = Environment.GetEnvironmentVariable("IGNIS_EXACT8192_PREFILL_ISOLATION") ?? "full";
+        bool flushEachLayer = Environment.GetEnvironmentVariable("IGNIS_FLUSH_EACH_LAYER") == "1" ||
+            (seqLen > 1 && fp16KvFullAttentionIsolation && exact8192PrefillIsolation != "full");
+        bool isolateFullAttentionPrefill = seqLen > 1 && fp16KvFullAttentionIsolation && exact8192PrefillIsolation == "full";
+        string defaultDecodeIsolation = LogicalMaxSeqLen <= 4160 ? "first-full" : "first-token-first-full";
+        string exact8192DecodeIsolation = Environment.GetEnvironmentVariable("IGNIS_EXACT8192_DECODE_ISOLATION") ?? defaultDecodeIsolation;
+        if (seqLen > 1 && fp16KvFullAttentionDecodeIsolation)
+            _fp16KvNeedsFirstDecodeIsolation = true;
+        bool isolateFullAttentionDecode = seqLen == 1 && !DebugForceSlowDecode && fp16KvFullAttentionDecodeIsolation &&
+            exact8192DecodeIsolation != "none" &&
+            (exact8192DecodeIsolation != "first-token-first-full" || _fp16KvNeedsFirstDecodeIsolation);
+        int firstFullAttentionLayer = _config.LayerTypes is null
+            ? -1
+            : Array.IndexOf(_config.LayerTypes, "full_attention");
+        bool splitPrefillBatch = Environment.GetEnvironmentVariable("IGNIS_SPLIT_PREFILL_BATCH") == "1";
         for (int layer = 0; layer < maxLayersToRun; layer++)
         {
+            bool isFullAttentionLayer = _config.LayerTypes is not null && layer < _config.LayerTypes.Length &&
+                _config.LayerTypes[layer] == "full_attention";
+            bool isolateThisDecodeLayer = isolateFullAttentionDecode && isFullAttentionLayer &&
+                (exact8192DecodeIsolation != "first-full" || layer == firstFullAttentionLayer);
+            if (layer > 0 && ((isolateFullAttentionPrefill && isFullAttentionLayer) || isolateThisDecodeLayer))
+            {
+                _ops.EndBatch();
+                _ops.BeginBatch();
+            }
+
             // CPU/GPU pipelining: submit chunks so GPU starts executing
-            if (layer > 0 && layer % splitInterval == 0 && seqLen == 1 && !DebugForceSlowDecode)
+            if (layer > 0 && layer % splitInterval == 0 && ((seqLen == 1 && !DebugForceSlowDecode) || (seqLen > 1 && splitPrefillBatch)))
                 _ops.SubmitAndContinueBatch();
             // In MinimalBarriers mode, only force barrier at layer boundaries
             if (_ops.MinimalBarriers)
                 _ops.ForceBarrier();
             RunTransformerLayer(layer, seqLen, posOffset, hiddenBytes);
+
+            if (flushEachLayer || (isolateFullAttentionPrefill && isFullAttentionLayer) || isolateThisDecodeLayer)
+            {
+                try
+                {
+                    _ops.EndBatch();
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException($"GPU batch failed after transformer layer {layer}.", ex);
+                }
+                _ops.BeginBatch();
+            }
 
             // Dump hidden state norm after each layer
             if (DebugDumpNorms)
@@ -370,11 +494,9 @@ public sealed unsafe class TransformerEngine : IDisposable
             }
         }
 
-        // 4b. Deferred quantization: bulk-encode FP32 KV cache after prefill
-        if (seqLen > 1 && TqKvCache is not null)
-        {
-            TqKvCache.BulkEncodeFromCache(_kvCache, seqLen, posOffset);
-        }
+        // 4b. TurboQuant prefill encode is performed inside each layer directly
+        // from FP32 K/V tensors. Do not bulk-encode from _kvCache here: the main
+        // cache may be FP16, and tq_encode expects float input.
 
         // 4c. Debug: dump pre-final-norm hidden state RMS per decode step
         if (Environment.GetEnvironmentVariable("IGNIS_DUMP_HIDDEN") is "1")
@@ -485,6 +607,8 @@ public sealed unsafe class TransformerEngine : IDisposable
 
         // End batched GPU command recording (submit + wait)
         _ops.EndBatch();
+        if (seqLen == 1 && fp16KvFullAttentionDecodeIsolation && exact8192DecodeIsolation == "first-token-first-full")
+            _fp16KvNeedsFirstDecodeIsolation = false;
 
         var dlSw = System.Diagnostics.Stopwatch.StartNew();
         if (greedy)
@@ -528,7 +652,7 @@ public sealed unsafe class TransformerEngine : IDisposable
         }
 
         // 7. Final logit softcapping (CPU-side) — skip in greedy mode (tanh is monotonic)
-        if (!greedy && _config.FinalLogitSoftcapping is float cap && cap > 0)
+        if (!greedy && ApplyFinalLogitSoftcapping && _config.FinalLogitSoftcapping is float cap && cap > 0)
         {
             // Debug: dump raw logits before softcapping
             if (Environment.GetEnvironmentVariable("IGNIS_DUMP_RAW_LOGITS") == "1")
@@ -581,6 +705,64 @@ public sealed unsafe class TransformerEngine : IDisposable
             _ops.KvCacheCopyFp16(src, dst, numHeads, seqLen, headDim, maxSeqLen, posOffset, srcSize, dstSize);
         else
             _ops.KvCacheCopy(src, dst, numHeads, seqLen, headDim, maxSeqLen, posOffset, srcSize, dstSize);
+    }
+
+    private static bool ShouldCompareFaCm2(int layer)
+    {
+        if (Environment.GetEnvironmentVariable("IGNIS_COMPARE_FA_CM2") is not "1")
+            return false;
+
+        string? targetText = Environment.GetEnvironmentVariable("IGNIS_COMPARE_FA_CM2_LAYER");
+        return !int.TryParse(targetText, out int targetLayer) || targetLayer == layer;
+    }
+
+    private void DumpFaCm2Comparison(int layer, uint numQHeads, uint seqLen, uint headDim,
+        Buffer referenceBuffer, Buffer cm2Buffer)
+    {
+        int count = checked((int)(numQHeads * seqLen * headDim));
+        float[] reference = _buf.DebugReadDeviceBuffer(referenceBuffer, count);
+        float[] cm2 = _buf.DebugReadDeviceBuffer(cm2Buffer, count);
+
+        double sumAbs = 0.0;
+        double sumRefAbs = 0.0;
+        double sumCm2Abs = 0.0;
+        float maxAbs = 0.0f;
+        int maxIdx = 0;
+        int badCount = 0;
+        int nonZeroCm2 = 0;
+
+        for (int idx = 0; idx < count; idx++)
+        {
+            float a = reference[idx];
+            float b = cm2[idx];
+            if (!float.IsFinite(a) || !float.IsFinite(b))
+                badCount++;
+
+            float diff = MathF.Abs(a - b);
+            sumAbs += diff;
+            sumRefAbs += MathF.Abs(a);
+            sumCm2Abs += MathF.Abs(b);
+            if (MathF.Abs(b) > 1.0e-7f)
+                nonZeroCm2++;
+            if (diff > maxAbs)
+            {
+                maxAbs = diff;
+                maxIdx = idx;
+            }
+        }
+
+        int elemsPerToken = checked((int)(numQHeads * headDim));
+        int token = maxIdx / elemsPerToken;
+        int rem = maxIdx % elemsPerToken;
+        int head = rem / (int)headDim;
+        int dim = rem % (int)headDim;
+        double meanAbs = sumAbs / count;
+        double meanRefAbs = sumRefAbs / count;
+        double meanCm2Abs = sumCm2Abs / count;
+        double rel = meanAbs / Math.Max(meanRefAbs, 1.0e-12);
+
+        Console.Error.WriteLine($"  [FA_CM2_COMPARE] layer={layer} qHeads={numQHeads} seq={seqLen} headDim={headDim} maxAbs={maxAbs:G6} meanAbs={meanAbs:G6} meanRefAbs={meanRefAbs:G6} meanCm2Abs={meanCm2Abs:G6} nonZeroCm2={nonZeroCm2}/{count} rel={rel:G6} bad={badCount}");
+        Console.Error.WriteLine($"  [FA_CM2_COMPARE] maxAt token={token} head={head} dim={dim} ref={reference[maxIdx]:G6} cm2={cm2[maxIdx]:G6}");
     }
 
     // ─── Internal Implementation ───
@@ -971,6 +1153,12 @@ public sealed unsafe class TransformerEngine : IDisposable
             }
         }
 
+        bool useDirectTqPrefillKv = TqKvCache is not null && seqLen > 1 && posOffset == 0 &&
+            !isKvShared && TqKvCache.UsesTurboQuantLayer(layer);
+        ulong directTqPrefillKvFp16Bytes = useDirectTqPrefillKv
+            ? (ulong)(seqLen * kvDim * sizeof(ushort))
+            : 0UL;
+
         if (!isKvShared)
         {
             if (!fuseAttnNorm)
@@ -1017,11 +1205,23 @@ public sealed unsafe class TransformerEngine : IDisposable
 
             // K per-head RMSNorm + KV Cache Update
             var kNorm = _weights.GetTensor($"{prefix}.self_attn.k_norm.weight");
-            var (kC, vC, _, _, maxSeqC, cacheSizeC) = _kvCache.GetLayerCache(layer);
+            bool useTqCompressedKv = TqKvCache is not null && TqKvCache.UsesTurboQuantLayer(layer);
+            Buffer kC = default;
+            Buffer vC = default;
+            uint maxSeqC = 0;
+            ulong cacheSizeC = 0;
+            if (!useTqCompressedKv)
+            {
+                var lc = _kvCache.GetLayerCache(layer);
+                kC = lc.KCache;
+                vC = lc.VCache;
+                maxSeqC = lc.MaxSeqLen;
+                cacheSizeC = lc.CacheSize;
+            }
 
             // Fused decode path: NormRoPE writes directly to KV cache (saves 2 dispatches + 1 barrier).
             // Disabled when KV cache is FP16 (fused shader writes FP32 only).
-            bool fuseKvNormCache = seqLen == 1 && !DebugForceSlowDecode && TqKvCache is null && !_kvFp16;
+            bool fuseKvNormCache = seqLen == 1 && !DebugForceSlowDecode && TqKvCache is null && !_kvFp16 && !useTqCompressedKv;
 
             // B4 barrier covers all Q/K/V projections (merged with B3 for fused path)
             if (!fuseAttnNorm)
@@ -1076,10 +1276,13 @@ public sealed unsafe class TransformerEngine : IDisposable
                     kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
 
                 _ops.InsertBarrier(); // B5: K/V after norm/RoPE
-                KvCacheCopyAdaptive(_scratch.KBuf, kC, numKvHeads, seqLen,
-                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
-                KvCacheCopyAdaptive(_scratch.VBuf, vC, numKvHeads, seqLen,
-                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                if (!useTqCompressedKv)
+                {
+                    KvCacheCopyAdaptive(_scratch.KBuf, kC, numKvHeads, seqLen,
+                        (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                    KvCacheCopyAdaptive(_scratch.VBuf, vC, numKvHeads, seqLen,
+                        (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                }
 
                 TqKvCache?.WriteKV(_scratch.KBuf, _scratch.VBuf, layer,
                     numKvHeads, seqLen, (uint)headDim, posOffset, kvBytes);
@@ -1087,13 +1290,28 @@ public sealed unsafe class TransformerEngine : IDisposable
             else if (fusePrefillTranspose)
             {
                 // Fused prefill: Norm + Transpose + RoPE for K → GateBuf [H, S, D]
-                if (useFF)
+                if (useDirectTqPrefillKv && useFF)
+                {
+                    var ff = _weights.GetTensor(_tensorPrefix + "rope_freqs.weight");
+                    _ops.NormTransposeRoPEFFDualF16(_scratch.KBuf, kNorm.Buffer, _scratch.GateBuf, ff.Buffer, _scratch.ActFp16,
+                        numKvHeads, seqLen, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset,
+                        kvBytes, kNorm.ByteSize, kvBytes, ff.ByteSize, directTqPrefillKvFp16Bytes);
+                }
+                else if (useFF)
                 {
                     var ff = _weights.GetTensor(_tensorPrefix + "rope_freqs.weight");
                     _ops.NormTransposeRoPEFF(_scratch.KBuf, kNorm.Buffer, _scratch.GateBuf, ff.Buffer,
                         numKvHeads, seqLen, (uint)headDim, _config.RmsNormEps,
                         ropeDim, ropeTheta, posOffset,
                         kvBytes, kNorm.ByteSize, kvBytes, ff.ByteSize);
+                }
+                else if (useDirectTqPrefillKv)
+                {
+                    _ops.NormTransposeRoPEDualF16(_scratch.KBuf, kNorm.Buffer, _scratch.GateBuf, _scratch.ActFp16,
+                        numKvHeads, seqLen, (uint)headDim, _config.RmsNormEps,
+                        ropeDim, ropeTheta, posOffset,
+                        kvBytes, kNorm.ByteSize, kvBytes, directTqPrefillKvFp16Bytes);
                 }
                 else
                 {
@@ -1102,16 +1320,31 @@ public sealed unsafe class TransformerEngine : IDisposable
                         ropeDim, ropeTheta, posOffset,
                         kvBytes, kNorm.ByteSize, kvBytes);
                 }
-                _ops.NormTransposeRoPE(_scratch.VBuf, _onesBuffer, _scratch.UpBuf,
-                    numKvHeads, seqLen, (uint)headDim, _config.RmsNormEps,
-                    0, 0.0f, 0,
-                    kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
+                if (useDirectTqPrefillKv)
+                {
+                    _ops.NormTransposeRoPEDualF16(_scratch.VBuf, _onesBuffer, _scratch.UpBuf, _scratch.TransposeTmp,
+                        numKvHeads, seqLen, (uint)headDim, _config.RmsNormEps,
+                        0, 0.0f, 0,
+                        kvBytes, (ulong)(headDim * sizeof(float)), kvBytes, directTqPrefillKvFp16Bytes);
+                }
+                else
+                {
+                    _ops.NormTransposeRoPE(_scratch.VBuf, _onesBuffer, _scratch.UpBuf,
+                        numKvHeads, seqLen, (uint)headDim, _config.RmsNormEps,
+                        0, 0.0f, 0,
+                        kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
+                }
 
                 _ops.InsertBarrier(); // B5: K/V after fused transpose
-                KvCacheCopyAdaptive(_scratch.GateBuf, kC, numKvHeads, seqLen,
-                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
-                KvCacheCopyAdaptive(_scratch.UpBuf, vC, numKvHeads, seqLen,
-                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                TqKvCache?.WriteKV(_scratch.GateBuf, _scratch.UpBuf, layer,
+                    numKvHeads, seqLen, (uint)headDim, posOffset, kvBytes);
+                if (!useTqCompressedKv)
+                {
+                    KvCacheCopyAdaptive(_scratch.GateBuf, kC, numKvHeads, seqLen,
+                        (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                    KvCacheCopyAdaptive(_scratch.UpBuf, vC, numKvHeads, seqLen,
+                        (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                }
             }
             else
             {
@@ -1136,10 +1369,15 @@ public sealed unsafe class TransformerEngine : IDisposable
                     kvBytes, (ulong)(headDim * sizeof(float)), kvBytes);
 
                 _ops.InsertBarrier(); // B5
-                KvCacheCopyAdaptive(_scratch.KBuf, kC, numKvHeads, seqLen,
-                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
-                KvCacheCopyAdaptive(_scratch.VBuf, vC, numKvHeads, seqLen,
-                    (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                TqKvCache?.WriteKV(_scratch.KBuf, _scratch.VBuf, layer,
+                    numKvHeads, seqLen, (uint)headDim, posOffset, kvBytes);
+                if (!useTqCompressedKv)
+                {
+                    KvCacheCopyAdaptive(_scratch.KBuf, kC, numKvHeads, seqLen,
+                        (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                    KvCacheCopyAdaptive(_scratch.VBuf, vC, numKvHeads, seqLen,
+                        (uint)headDim, maxSeqC, posOffset, kvBytes, cacheSizeC);
+                }
             }
         }
 
@@ -1149,19 +1387,32 @@ public sealed unsafe class TransformerEngine : IDisposable
         ulong cacheSizeAttn;
         bool useTqSharpening = false;
         bool attnKvIsFp16 = false;
-        if (TqKvCache is not null && seqLen == 1)
+        if (useDirectTqPrefillKv)
         {
-            // Decode: use TQ decompressed for full-attention, standard for SWA
+            // Initial prefill stores compressed TQ KV for future decode. The
+            // K/V norm-transpose pass also emitted FP16 temporary K/V, so the
+            // attention pass can use the optimized FP16-KV FlashAttention path
+            // without separate F32->F16 conversion dispatches.
+            kCacheAttn = _scratch.ActFp16;
+            vCacheAttn = _scratch.TransposeTmp;
+            maxSeqAttn = seqLen;
+            cacheSizeAttn = directTqPrefillKvFp16Bytes;
+            attnKvIsFp16 = true;
+        }
+        else if (TqKvCache is not null)
+        {
+            // Use TQ-decompressed KV for full-attention, standard cache for SWA.
             uint kvLenDec = posOffset + seqLen;
             var dec = TqKvCache.DecompressForAttention(layer, kvLenDec);
             if (dec.HasValue)
             {
-                // Full attention layer: use TQ-decompressed KV + sharpening
+                // Full attention layer: use TQ-decompressed KV. Sharpen decode only;
+                // prefill should preserve prompt processing as closely as possible.
                 kCacheAttn = dec.Value.KBuf;
                 vCacheAttn = dec.Value.VBuf;
                 maxSeqAttn = dec.Value.MaxSeqLen;
                 cacheSizeAttn = dec.Value.CacheSize;
-                useTqSharpening = true;
+                useTqSharpening = seqLen == 1;
                 attnKvIsFp16 = TqKvCache.Fp16Temp;
             }
             else
@@ -1187,7 +1438,6 @@ public sealed unsafe class TransformerEngine : IDisposable
         }
         uint kvLen = posOffset + seqLen;
         ulong scoresBytes = (ulong)(numQHeads * seqLen * kvLen * sizeof(float));
-        EnsureScoresBuffer(scoresBytes);
 
         // Attention sharpening: alpha(N) = 1 + c * sqrt(ln(N)) for TQ layers
         float attnScaling = 1.0f;
@@ -1211,6 +1461,7 @@ public sealed unsafe class TransformerEngine : IDisposable
                 // Split-K decode: better GPU occupancy for long-ctx decode.
                 // Reuse _scratch.ScoresBuf as aux (it is unused during decode attention).
                 ulong auxSize = (ulong)(splitK * numQHeads * ((uint)headDim + 2) * sizeof(float));
+                EnsureScoresBuffer(auxSize);
                 _ops.FlashAttentionDecodeSplitK(_scratch.QBuf, kCacheAttn, vCacheAttn, _scratch.ScoresBuf, _scratch.AttnOut,
                     numQHeads, numKvHeads, kvLen, (uint)headDim,
                     attnScaling, slidingWindow, posOffset, maxSeqAttn, splitK,
@@ -1233,12 +1484,65 @@ public sealed unsafe class TransformerEngine : IDisposable
             // Q is in AttnOut [H, S, D] from NormTransposeRoPE.
             // Output to QBuf [S, H, D] (seq-first) — no reverse transpose needed.
             // Note: Gemma models pre-scale Q via query_pre_attn_scalar, so no 1/sqrt(D) needed.
-            bool useFaCm2 = UseFaCm2 && attnKvIsFp16 && seqLen >= 32 && (uint)headDim == 256u;
+            // Recent pp sweep shows FA-CM2 wins from pp=128 upward on the target
+            // RTX 5070 Ti Laptop path; keep the environment override for diagnostics.
+            uint faCm2MinSeqLen = 128u;
+            if (uint.TryParse(Environment.GetEnvironmentVariable("IGNIS_FA_CM2_PREFILL_MIN_SEQ"), out uint forcedFaCm2MinSeqLen))
+                faCm2MinSeqLen = forcedFaCm2MinSeqLen;
+
+            bool compareFaCm2 = ShouldCompareFaCm2(layer);
+            bool useFaCm2 = UseFaCm2 && attnKvIsFp16 &&
+                (seqLen >= faCm2MinSeqLen || compareFaCm2) &&
+                ((uint)headDim == 256u || (uint)headDim == 512u);
             if (useFaCm2)
-                _ops.FlashAttentionPrefillCm2(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf,
-                    numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
-                    attnScaling, slidingWindow, posOffset, maxSeqAttn,
-                    attnOutBytes, cacheSizeAttn, cacheSizeAttn, qBytes);
+            {
+                // Split-K is intended for full-attention long-context layers, but the current
+                // Split-K partial/reduce shader is validated only for the 256-wide CM2 tile.
+                // Gemma 4 full_attention uses headDim=512: the non-Split FA-CM2 path is valid
+                // and fast, while Split-K currently device-losts at pp=8192. Sliding-window
+                // layers only attend to a small recent window, so splitting the full KV range
+                // creates many empty/low-value splits and a very large reduce dispatch.
+                bool allowFaCm2SplitK = slidingWindow == 0 && (uint)headDim == 256u;
+                uint faCm2SplitK = allowFaCm2SplitK
+                    ? (kvLen >= 8192 ? 4u : kvLen > 4096 ? 2u : 1u)
+                    : 1u;
+                if (allowFaCm2SplitK && uint.TryParse(Environment.GetEnvironmentVariable("IGNIS_FA_CM2_PREFILL_SPLITK"), out uint forcedSplitK))
+                    faCm2SplitK = forcedSplitK < 2 ? 1u : forcedSplitK;
+                if (compareFaCm2)
+                {
+                    EnsureScoresBuffer(qBytes);
+                    _ops.FlashAttentionPrefillFp16Kv(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.ScoresBuf,
+                        numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                        attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                        attnOutBytes, cacheSizeAttn, cacheSizeAttn, qBytes);
+                    _ops.InsertBarrier();
+                    _ops.FillBufferInBatch(_scratch.QBuf, qBytes);
+                    _ops.FlashAttentionPrefillCm2(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf, _scratch.QBuf, _scratch.TransposeTmp,
+                        numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                        attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                        attnOutBytes, cacheSizeAttn, cacheSizeAttn, qBytes, qBytes, qBytes);
+
+                    _ops.EndBatch();
+                    DumpFaCm2Comparison(layer, numQHeads, seqLen, (uint)headDim, _scratch.ScoresBuf, _scratch.QBuf);
+                    _ops.BeginBatch();
+                }
+                else if (faCm2SplitK >= 2)
+                {
+                    ulong partialBytes = (ulong)faCm2SplitK * seqLen * numQHeads * ((uint)headDim + 2u) * sizeof(float);
+                    EnsureScoresBuffer(partialBytes);
+                    _ops.FlashAttentionPrefillCm2SplitK(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.ScoresBuf, _scratch.QBuf,
+                        numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                        attnScaling, slidingWindow, posOffset, maxSeqAttn, faCm2SplitK,
+                        attnOutBytes, cacheSizeAttn, cacheSizeAttn, partialBytes, qBytes);
+                }
+                else
+                {
+                    _ops.FlashAttentionPrefillCm2(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf, _scratch.QBuf, _scratch.TransposeTmp,
+                        numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
+                        attnScaling, slidingWindow, posOffset, maxSeqAttn,
+                        attnOutBytes, cacheSizeAttn, cacheSizeAttn, qBytes, qBytes, qBytes);
+                }
+            }
             else if (attnKvIsFp16)
                 _ops.FlashAttentionPrefillFp16Kv(_scratch.AttnOut, kCacheAttn, vCacheAttn, _scratch.QBuf,
                     numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
@@ -1253,6 +1557,7 @@ public sealed unsafe class TransformerEngine : IDisposable
         else
         {
             // Debug slow decode: separate score/softmax/value dispatches
+            EnsureScoresBuffer(scoresBytes);
             Buffer qForAttn = _scratch.QBuf;
             _ops.AttentionScore(qForAttn, kCacheAttn, _scratch.ScoresBuf,
                 numQHeads, numKvHeads, seqLen, kvLen, (uint)headDim,
@@ -1371,7 +1676,7 @@ public sealed unsafe class TransformerEngine : IDisposable
         }
 
         // ─── MLP Block ───
-        uint interSize = (uint)_config.IntermediateSize;
+        uint interSize = (uint)_mlpIntermediateSizes[layer];
         ulong interBytes = (ulong)(seqLen * interSize * sizeof(float));
 
         if (fuseMlpBF16)
@@ -1716,13 +2021,13 @@ public sealed unsafe class TransformerEngine : IDisposable
         _buf.UploadToBuffer(_onesMem, ones);
     }
 
-    private ScratchBuffers AllocateScratchBuffers(ModelConfig config, int maxSeqLen, int globalHeadDim)
+    private ScratchBuffers AllocateScratchBuffers(ModelConfig config, int maxSeqLen, int globalHeadDim, int maxMlpIntermediateSize)
     {
         uint hidden = (uint)config.HiddenSize;
         uint maxSeq = (uint)maxSeqLen;
         uint qDim = (uint)config.NumAttentionHeads * (uint)Math.Max(config.HeadDim, globalHeadDim);
         uint kvDim = (uint)config.NumKeyValueHeads * (uint)Math.Max(config.HeadDim, globalHeadDim);
-        uint interSize = (uint)config.IntermediateSize;
+        uint interSize = (uint)maxMlpIntermediateSize;
 
         ulong hiddenBytes = (ulong)(maxSeq * hidden * sizeof(float));
         ulong qBytes = (ulong)(maxSeq * qDim * sizeof(float));
@@ -1770,11 +2075,12 @@ public sealed unsafe class TransformerEngine : IDisposable
             BufferUsageFlags.StorageBufferBit,
             MemoryPropertyFlags.HostVisibleBit | MemoryPropertyFlags.HostCoherentBit);
 
-        // Pre-allocate scores buffer for max KV length
-        // numQHeads * maxSeq * maxSeq * sizeof(float) — covers both prefill and decode
-        ulong maxScoresBytes = (ulong)(config.NumAttentionHeads * maxSeq * maxSeq * sizeof(float));
-        (s.ScoresBuf, s.ScoresMem) = _buf.CreateDeviceBuffer(maxScoresBytes);
-        s.ScoresSize = maxScoresBytes;
+        // ScoresBuf is intentionally allocated lazily. The optimized FlashAttention/CM2
+        // paths do not need a full [heads, q, kv] score matrix; pre-allocating it for
+        // long contexts (for example pp=8192) can consume multiple GiB before the
+        // engine even reaches the Split-K path. Slow/debug attention and Split-K aux
+        // paths call EnsureScoresBuffer with the exact required size.
+        s.ScoresSize = 0;
 
         // Per-layer input buffers
         int perLayerDim = config.HiddenSizePerLayerInput;

@@ -1,10 +1,19 @@
+using IgnisCore.Model;
+
 namespace IgnisCore;
 
 class Program
 {
-    static void Main(string[] args)
+    static async Task Main(string[] args)
     {
         var options = CliOptions.Parse(args);
+
+        string resolvedModelDir = await HuggingFaceModelDownloader.EnsureModelAsync(options);
+        if (options.DownloadOnly)
+        {
+            Console.WriteLine($"Downloaded model is ready: {resolvedModelDir}");
+            return;
+        }
 
         if (options.Cm2Test)
         {
@@ -142,7 +151,6 @@ class Program
             session.GenerateStreaming(trimmed, token =>
             {
                 Console.Write(token);
-                Console.Out.Flush();
             });
 
             Console.WriteLine("\n");

@@ -16,8 +16,12 @@
 layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0) readonly buffer QBuf { float     Q[]; };
-layout(set = 0, binding = 1) readonly buffer KBuf { float16_t K[]; };
-layout(set = 0, binding = 2) readonly buffer VBuf { float16_t V[]; };
+// Read FP16 KV as packed uint half-pairs instead of typed float16_t[] storage.
+// On NVIDIA Vulkan, exact 8192-aligned per-head FP16 storage strides can
+// device-lost in the typed half-buffer path. Packed reads keep the same memory
+// layout while avoiding that compiler/driver hazard.
+layout(set = 0, binding = 1) readonly buffer KBuf { uint K[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { uint V[]; };
 layout(set = 0, binding = 3) writeonly buffer OBuf { float O[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -39,6 +43,16 @@ layout(push_constant) uniform PushConstants {
 
 shared float s_q[512];
 shared float s_scores[BC];
+
+float load_k_half(uint half_idx) {
+    vec2 v = unpackHalf2x16(K[half_idx >> 1]);
+    return ((half_idx & 1) == 0) ? v.x : v.y;
+}
+
+float load_v_half(uint half_idx) {
+    vec2 v = unpackHalf2x16(V[half_idx >> 1]);
+    return ((half_idx & 1) == 0) ? v.x : v.y;
+}
 
 void main() {
     uint wg = gl_WorkGroupID.x;
@@ -87,7 +101,7 @@ void main() {
                 float partial = 0.0;
                 for (uint i = 0; i < dps; i++) {
                     uint d = sg_lane * dps + i;
-                    partial += s_q[d] * float(K[k_base + d]);
+                    partial += s_q[d] * load_k_half(k_base + d);
                 }
                 score = subgroupAdd(partial) * scale;
             }
@@ -112,8 +126,8 @@ void main() {
             l_val += w;
             uint kv_pos = kv_block + c;
             uint v_base = kv_h * maxSeqLen * headDim + kv_pos * headDim;
-            o0 += w * float(V[v_base + d_out]);
-            if (dpt > 1) o1 += w * float(V[v_base + d_out + 1]);
+            o0 += w * load_v_half(v_base + d_out);
+            if (dpt > 1) o1 += w * load_v_half(v_base + d_out + 1);
         }
 
         barrier();
